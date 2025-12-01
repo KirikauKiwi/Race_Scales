@@ -9,107 +9,209 @@
 //
 // Save a backup of your old main.cpp first.
 
+// -----------------------------------------------------------------------------
+// Undefine possible conflicting macros
+// -----------------------------------------------------------------------------
 #undef min
 #undef max
 
-#include <M5Unified.h>
-#include <M5UnitUnifiedWEIGHT.h>
-#include "esp_wifi.h"
-#include "esp_system.h"
+// -----------------------------------------------------------------------------
+// Standard / STL
+// -----------------------------------------------------------------------------
+#include <math.h>
+#include <vector>
+
+// -----------------------------------------------------------------------------
+// ESP32 / Arduino core
+// -----------------------------------------------------------------------------
 #include <WiFi.h>
 #include <esp_now.h>
 #include <WebServer.h>
 #include <Preferences.h>
-#include <math.h>
-#include <vector>
+#include <ArduinoJson.h>
+#include "esp_wifi.h"
+#include "esp_system.h"
 
-m5::unit::UnitWeightI2C scale;
+// -----------------------------------------------------------------------------
+// M5Stack
+// -----------------------------------------------------------------------------
+#include <M5Unified.h>
+#include <M5UnitUnified.h>
+#include <M5UnitUnifiedWEIGHT.h>
+#include <M5Utility.h>
+
+// -----------------------------------------------------------------------------
+// Project headers
+// -----------------------------------------------------------------------------
+#include "NodeCalibration.h"
+
+// -----------------------------------------------------------------------------
+// Globals: hardware / framework objects
+// -----------------------------------------------------------------------------
+m5::unit::UnitUnified Units;
+m5::unit::UnitWeightI2C weightUnit;
 Preferences prefs;
 WebServer server(80);
 
+// -----------------------------------------------------------------------------
+// Configuration constants
+// -----------------------------------------------------------------------------
 #define DEFAULT_CHANNEL 6
-#define ALPHA 0.2f
-#define REFRESH_MS 500
+#define ALPHA           0.2f
+#define REFRESH_MS      500
 
 // Buzzer pin (G2 on StickC Plus) -> GPIO 2
 #define BUZZER_PIN 2
 
-enum Corner { FL=0, FR=1, RL=2, RR=3 };
-enum HubMode { MODE_MAIN, MODE_CORNER_SELECT, MODE_DIAG };
-enum UnitMode { UNIT_KG = 0, UNIT_LB = 1 };
+// NVS namespaces
+#define PREF_NS_UI   "ui"
+#define PREF_NS_CAL  "cal"
+#define PREF_NS_MAP  "map"
 
+// Units
 const float LB_FACTOR = 2.2046226218f;
 
-// state
-float cornerWeights[4] = {0,0,0,0};        // stored in kg internally (calibrated values)
-bool cornerAssigned[4] = {false,false,false,false};
-uint8_t cornerMacs[4][6] = {{0}};
-float hubSmoothed = NAN;
-float tareOffset = 0.0f;          // non-persistent
-bool discoveryMode = false;
-int identifyTarget = -1;
-int pendingIdentifyIndex = -1;
-bool identPending = false;
-String pendingMac = "";
-HubMode hubMode = MODE_MAIN;
-int cornerSelection = 0;
-bool diagMode = false;
-bool tareAllowed = true;
-const char* cornerNames[] = {"FL","FR","RL","RR"};
-int uiPage = 0;   // 0 = Assigned corner weight, 1 = 4-corner weights, 2 = percentages
-unsigned long cs_btnA_pressTime = 0;
-bool cs_btnA_isPressed = false;
+// Preferences keys
+const char* PREF_NS_WIFI = "wifi";
+const char* KEY_SSID     = "ssid";
+const char* KEY_PASS     = "pass";
+const char* KEY_UNIT     = "unit";  // "kg" or "lb"
 
-// transient structure used during Zero->Span flow
-struct CalTransient {
-  String mac; // sanitized uppercase without colons, e.g. "AABBCCDDEEFF"
-  float zeroRaw;
-  bool haveZero;
+// UI / timing constants
+const unsigned long LONGPRESS_MS        = 750;    // 0.75s long press
+const float         WEIGHT_EPS          = 0.05f;  // small epsilon for redraw
+const unsigned long IDENTIFY_TIMEOUT_MS = 45000;
+const unsigned long RECENT_MAC_WINDOW_MS = 10000;
+const unsigned long NODE_TIMEOUT_MS     = 5000;
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+enum HubMode {
+    MODE_MAIN = 0,
+    MODE_CORNER_SELECT = 1,
+    MODE_DIAG = 2
 };
-std::vector<CalTransient> calTransients;
 
-int lastUiPage = -1;       // tracks page changes
+enum Corner {
+    FL = 0,
+    FR = 1,
+    RL = 2,
+    RR = 3
+};
 
-// previous values for partial redraw, use small epsilon
-const float WEIGHT_EPS = 0.05f;
-float prevCornerWeights[4] = { -9999.f, -9999.f, -9999.f, -9999.f };
-float prevFrontPct = -9999.f;
-float prevRearPct  = -9999.f;
-float prevCrossPct = -9999.f;
-float prevAssigned = -9999.f;
+enum UnitMode {
+    UNIT_KG = 0,
+    UNIT_LB = 1
+};
 
-// last seen esp-now sender
+// Unified role selection (Hub vs Node)
+enum DeviceRole {
+    ROLE_UNKNOWN = 0,
+    ROLE_HUB     = 1,
+    ROLE_NODE    = 2
+};
+
+// -----------------------------------------------------------------------------
+// State
+// -----------------------------------------------------------------------------
+// Corner / weight state
+float   cornerWeights[4]      = {0, 0, 0, 0};   // stored in kg internally (calibrated)
+bool    cornerAssigned[4]     = {false, false, false, false};
+uint8_t cornerMacs[4][6]      = {{0}};
+
+float hubSmoothed      = NAN;
+float nodeRawSmoothed  = NAN;   // node-role: smoothed raw kg for calibration
+float tareOffset       = 0.0f;  // non-persistent
+float globalTare[4]    = {0, 0, 0, 0};
+
+// UI state
+HubMode hubMode        = MODE_MAIN;
+int     cornerSelection = 0;
+int     uiPage          = 0;    // 0 = Assigned corner, 1 = 4-corner, 2 = percentages
+int     lastUiPage      = -1;   // tracks page changes
+bool    tareAllowed     = true;
+const char* cornerNames[] = {"FL", "FR", "RL", "RR"};
+
+// Previous values for partial redraw
+float prevCornerWeights[4] = {-9999.f, -9999.f, -9999.f, -9999.f};
+float prevFrontPct         = -9999.f;
+float prevRearPct          = -9999.f;
+float prevCrossPct         = -9999.f;
+float prevAssigned         = -9999.f;
+
+// Role / discovery state
+DeviceRole gRole             = ROLE_UNKNOWN;
+bool       roleDetectionActive = true;  // during startup we scan ESP-NOW to see if a hub exists
+bool       hubSeenDuringDetect = false;
+
+// ESP-NOW tracking
 uint8_t lastEspNowMac[6] = {0};
 unsigned long lastEspNowTs = 0;
 
-// identify timing
+// Identify timing
 unsigned long identifyStartMillis = 0;
-const unsigned long IDENTIFY_TIMEOUT_MS = 10000;
-const unsigned long RECENT_MAC_WINDOW_MS = 10000;
 
-const char* PREF_NS_WIFI = "wifi";
-const char* KEY_SSID = "ssid";
-const char* KEY_PASS = "pass";
+// Node connectivity tracking
+unsigned long lastSeen[4] = {0, 0, 0, 0};
 
-const char* PREF_NS_UI = "ui";
-const char* KEY_UNIT = "unit"; // "kg" or "lb"
+// Global base MAC for the HUB
+uint8_t baseMac[6] = {0, 0, 0, 0, 0, 0};
 
-// unit selection state
-UnitMode unitMode = UNIT_KG;
+// -----------------------------------------------------------------------------
+// Calibration objects
+// -----------------------------------------------------------------------------
+NodeCalibration cal("cal");  // stored under NVS namespace "cal"
+NodeCalibration hubCal;
 
-// map version for UI instant-update
-volatile uint32_t mapVersion = 0;
+// Identify mode state
+int identifyTarget = -1;           // Corner index currently being identified (0–3), or -1 for none
+int pendingIdentifyIndex = -1;     // Corner index we are waiting to confirm
+bool identPending = false;         // True when a MAC has been detected and waiting for acceptance
+String pendingMac = "";            // MAC that was detected for identification
+bool discoveryMode = false;        // True while scanning/listening for identify event
 
-// first-draw flags
-bool cs_firstDraw = true;
-bool diag_firstDraw = true;
-bool assigned_firstDraw = true; // for assigned page when switching back
 
-// forward declarations
+// ============================================================================
+//  CONNECTION STATE + UI FLAGS
+// ============================================================================
+
+// Return true if the given corner index has been seen recently
+bool isConnected(int idx) {
+    if (idx < 0 || idx > 3) return false;
+
+    // Local hub always counts as connected
+    if (cornerAssigned[idx] && memcmp(cornerMacs[idx], baseMac, 6) == 0) {
+        return true;
+    }
+
+    // Remote node
+    if (!cornerAssigned[idx]) return false;
+    return (millis() - lastSeen[idx]) <= NODE_TIMEOUT_MS;
+}
+
+UnitMode unitMode = UNIT_KG;               // kg/lb state
+volatile uint32_t mapVersion = 0;          // UI update invalidation counter
+bool cs_firstDraw       = true;
+bool diag_firstDraw     = true;
+bool assigned_firstDraw = true;
+
+// -----------------------------------------------------------------------------
+// NVS KEYS (short names only — replaces too-long "cornerSetupActive")
+// -----------------------------------------------------------------------------
+const char* KEY_CS = "csActive";
+
+// ============================================================================
+//  FORWARD DECLARATIONS  (must stay here)
+// ============================================================================
+
+// Page generators
 String makeRootPage();
 String makeSetupPage();
 String makeWifiPage();
 String makeCalPage();
+
+// HTTP handlers
 void handleRoot();
 void handleData();
 void handleStart();
@@ -120,15 +222,20 @@ void handleIdentifyStart();
 void handleIdentifyStatus();
 void handleIdentifyCancel();
 void handleIdentifyAcceptLocal();
+void nodeSendWeight(float kg);
 void handleMode();
 void handleWifiPage();
 void handleSaveWifi();
 void handleMapVersion();
 void handleUnits();
 void handleSetUnits();
+
+// Data loading
 void loadMap();
 void loadWifiCredentials(String &outSsid, String &outPass);
-void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len);
+void saveMap();
+
+// Drawing functions
 void drawMainLCD();
 void drawDiagLCD();
 void drawCornerSelectScreen();
@@ -136,491 +243,666 @@ void drawPageAssigned();
 void drawPageCorners();
 void drawPagePercentages();
 
-// calibration endpoints forward
+// Calibration endpoints
 void handleCalZero();
 void handleCalSpan();
 void handleCalReset();
 void handleCalGet();
+void handleCalPage();
 
-// ---------------- Calibration helpers (MAC-based) ----------------
 
-// Sanitize MAC string: remove separators and uppercase (AABBCCDDEEFF)
+// ESP-NOW receive handler
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len);
+
+String cornerNameForMac(const uint8_t *mac);
+
+
+// ============================================================================
+//  CALIBRATION HELPERS
+// ============================================================================
+
+// Remove separators and uppercase (AABBCCDDEEFF)
 static String macSanitize(const String &mac) {
-  String out;
-  for (unsigned int i = 0; i < mac.length(); ++i) {
-    char c = mac.charAt(i);
-    if (c == ':' || c == '-' || c == ' ') continue;
-    out += (char)toupper(c);
-  }
-  return out;
+    String out;
+    for (unsigned int i = 0; i < mac.length(); ++i) {
+        char c = mac.charAt(i);
+        if (c == ':' || c == '-' || c == ' ') continue;
+        out += (char)toupper(c);
+    }
+    return out;
 }
-static String calKeySlope(const String &mac) { return String("cal_") + macSanitize(mac) + "_s"; }
-static String calKeyInter(const String &mac) { return String("cal_") + macSanitize(mac) + "_i"; }
-static String calNodesKey() { return String("cal_nodes"); }
 
-// Return true if calibration exists for this MAC (mac can be colon or sanitized)
+static String calKeySlope(const String &mac) { return "cal_" + macSanitize(mac) + "_s"; }
+static String calKeyInter(const String &mac) { return "cal_" + macSanitize(mac) + "_i"; }
+static String calNodesKey()                  { return "cal_nodes"; }
+
 bool hasCalibrationForMac(const String &mac) {
-  prefs.begin("cal", true);
-  float s = prefs.getFloat(calKeySlope(mac).c_str(), NAN);
-  float it = prefs.getFloat(calKeyInter(mac).c_str(), NAN);
-  prefs.end();
-  return (!isnan(s) && !isnan(it));
+    prefs.begin("cal", true);
+    float s  = prefs.getFloat(calKeySlope(mac).c_str(), NAN);
+    float it = prefs.getFloat(calKeyInter(mac).c_str(), NAN);
+    prefs.end();
+    return (!isnan(s) && !isnan(it));
 }
 
-// Load calibration for mac into slope/intercept (returns defaults if missing)
 void loadCalibrationForMac(const String &mac, float &slope, float &intercept) {
-  prefs.begin("cal", true);
-  slope = prefs.getFloat(calKeySlope(mac).c_str(), NAN);
-  intercept = prefs.getFloat(calKeyInter(mac).c_str(), NAN);
-  prefs.end();
-  if (isnan(slope) || isnan(intercept)) { slope = 1.0f; intercept = 0.0f; }
+    prefs.begin("cal", true);
+    slope     = prefs.getFloat(calKeySlope(mac).c_str(), NAN);
+    intercept = prefs.getFloat(calKeyInter(mac).c_str(), NAN);
+    prefs.end();
+    if (isnan(slope) || isnan(intercept)) {
+        slope     = 1.0f;
+        intercept = 0.0f;
+    }
 }
 
-// Save calibration and add mac to cal_nodes CSV list (sanitized)
 void saveCalibrationForMac(const String &mac, float slope, float intercept) {
-  prefs.begin("cal", false);
-  prefs.putFloat(calKeySlope(mac).c_str(), slope);
-  prefs.putFloat(calKeyInter(mac).c_str(), intercept);
-  String nodes = prefs.getString(calNodesKey().c_str(), "");
-  String smac = macSanitize(mac);
-  if (nodes.indexOf(smac) < 0) {
-    if (nodes.length() > 0) nodes += ",";
-    nodes += smac;
-    prefs.putString(calNodesKey().c_str(), nodes);
-  }
-  prefs.end();
+    prefs.begin("cal", false);
+    prefs.putFloat(calKeySlope(mac).c_str(), slope);
+    prefs.putFloat(calKeyInter(mac).c_str(), intercept);
+
+    String list = prefs.getString(calNodesKey().c_str(), "");
+    String smac = macSanitize(mac);
+
+    if (list.indexOf(smac) < 0) {
+        if (list.length()) list += ",";
+        list += smac;
+        prefs.putString(calNodesKey().c_str(), list);
+    }
+
+    prefs.end();
 }
 
-// Remove calibration for a MAC (and remove it from cal_nodes)
 void removeCalibrationForMac(const String &mac) {
-  prefs.begin("cal", false);
-  prefs.remove(calKeySlope(mac).c_str());
-  prefs.remove(calKeyInter(mac).c_str());
-  String nodes = prefs.getString(calNodesKey().c_str(), "");
-  String smac = macSanitize(mac);
-  std::vector<String> parts;
-  int start = 0;
-  while (start < (int)nodes.length()) {
-    int comma = nodes.indexOf(',', start);
-    if (comma < 0) comma = nodes.length();
-    String p = nodes.substring(start, comma);
-    if (p != smac && p.length() > 0) parts.push_back(p);
-    start = comma + 1;
-  }
-  String newnodes;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i) newnodes += ",";
-    newnodes += parts[i];
-  }
-  prefs.putString(calNodesKey().c_str(), newnodes);
-  prefs.end();
+    prefs.begin("cal", false);
+    prefs.remove(calKeySlope(mac).c_str());
+    prefs.remove(calKeyInter(mac).c_str());
+
+    String list = prefs.getString(calNodesKey().c_str(), "");
+    String smac = macSanitize(mac);
+
+    std::vector<String> parts;
+    int start = 0;
+    while (start < list.length()) {
+        int comma = list.indexOf(',', start);
+        if (comma < 0) comma = list.length();
+        String p = list.substring(start, comma);
+        if (p != smac && p.length()) parts.push_back(p);
+        start = comma + 1;
+    }
+
+    String out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += ",";
+        out += parts[i];
+    }
+
+    prefs.putString(calNodesKey().c_str(), out);
+    prefs.end();
 }
 
-// Return list of sanitized MACs from cal_nodes
 std::vector<String> listCalibratedNodes() {
-  prefs.begin("cal", true);
-  String nodes = prefs.getString(calNodesKey().c_str(), "");
-  prefs.end();
-  std::vector<String> out;
-  int start = 0;
-  while (start < (int)nodes.length()) {
-    int comma = nodes.indexOf(',', start);
-    if (comma < 0) comma = nodes.length();
-    String p = nodes.substring(start, comma);
-    if (p.length() > 0) out.push_back(p);
-    start = comma + 1;
-  }
-  return out;
+    prefs.begin("cal", true);
+    String nodes = prefs.getString(calNodesKey().c_str(), "");
+    prefs.end();
+
+    std::vector<String> out;
+    int start = 0;
+    while (start < nodes.length()) {
+        int comma = nodes.indexOf(',', start);
+        if (comma < 0) comma = nodes.length();
+        String p = nodes.substring(start, comma);
+        if (p.length()) out.push_back(p);
+        start = comma + 1;
+    }
+    return out;
 }
 
-// Convert mac bytes to "AA:BB:CC:DD:EE:FF"
+
+// ============================================================================
+//  MAC UTILITIES
+// ============================================================================
+
 String macToString(const uint8_t mac[6]) {
-  char buf[32];
-  sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
-          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  return String(buf);
+    char buf[32];
+    sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return String(buf);
 }
 
-// Convert mac bytes to sanitized string "AABBCCDDEEFF"
 String macToSanitized(const uint8_t mac[6]) {
-  String s;
-  for (int i = 0; i < 6; ++i) {
-    char b[3];
-    sprintf(b, "%02X", mac[i]);
-    s += String(b);
-  }
-  return s;
+    String s;
+    char buf[3];
+    for (int i = 0; i < 6; ++i) {
+        sprintf(buf, "%02X", mac[i]);
+        s += buf;
+    }
+    return s;
 }
 
-// Apply stored calibration for a mac to a raw kg value
-float applyCalibrationForMac(const String &mac, float rawKg) {
-  float s=1.0f, it=0.0f;
-  loadCalibrationForMac(mac, s, it);
-  return s * rawKg + it;
+bool parseMacStringToBytes(const String &str, uint8_t out[6]) {
+    int a, b, c, d, e, f;
+    if (sscanf(str.c_str(), "%02X:%02X:%02X:%02X:%02X:%02X",
+               &a,&b,&c,&d,&e,&f) == 6) {
+        out[0]=a; out[1]=b; out[2]=c; out[3]=d; out[4]=e; out[5]=f;
+        return true;
+    }
+    return false;
 }
 
-// ---------------- helpers ----------------
+// ============================================================================
+//  MAC ASSIGNMENT + BEEP
+// ============================================================================
 
-bool parseMacStringToBytes(const String &macStr, uint8_t out[6]) {
-  int a,b,c,d,e,f;
-  if (sscanf(macStr.c_str(), "%02X:%02X:%02X:%02X:%02X:%02X", &a,&b,&c,&d,&e,&f) == 6) {
-    out[0] = (uint8_t)a; out[1] = (uint8_t)b; out[2] = (uint8_t)c;
-    out[3] = (uint8_t)d; out[4] = (uint8_t)e; out[5] = (uint8_t)f;
-    return true;
-  }
-  return false;
-}
-
-// Remove identical MAC from any other corner so a MAC only belongs to one corner at a time
 void clearMacFromOtherCorners(const uint8_t mac[6]) {
-  for (int i=0;i<4;i++) {
-    if (memcmp(cornerMacs[i], mac, 6) == 0) {
-      // clear it
-      for (int b=0;b<6;b++) cornerMacs[i][b] = 0x00;
-      cornerAssigned[i] = false;
-      // persist change
-      prefs.begin("map", false);
-      prefs.putBytes(("mac"+String(i)).c_str(), cornerMacs[i], 6);
-      prefs.end();
-    }
-  }
-}
-
-// short beep using LEDC tone on buzzer pin
-void beep() {
-  const int channel = 0;
-  const int freq = 3000;     // tone frequency
-  const int duty = 220;      // 0–255 (≈80% volume). Increase for louder.
-
-  ledcWriteTone(channel, freq);
-  ledcWrite(channel, duty);
-  delay(120);
-  ledcWriteTone(channel, 0);
-}
-
-// assign a MAC string like "AA:BB:CC:DD:EE:FF" to corner idx; increments mapVersion
-void assignCornerMacFromString(int idx, const String &macStr) {
-  uint8_t mac[6];
-  if (!parseMacStringToBytes(macStr, mac)) return;
-  // ensure uniqueness: remove this mac from any other corners
-  clearMacFromOtherCorners(mac);
-  for (int i=0;i<6;i++) cornerMacs[idx][i] = mac[i];
-  cornerAssigned[idx] = true;
-  prefs.begin("map", false);
-  prefs.putBytes(("mac"+String(idx)).c_str(), cornerMacs[idx], 6);
-  prefs.end();
-  mapVersion++;
-  // audio feedback
-  beep();
-}
-
-// assign the HUB's own MAC to a corner (ensuring it's removed from other corners first)
-void assignCornerMacFromLocal(int idx) {
-  uint8_t baseMac[6];
-  esp_read_mac(baseMac, ESP_MAC_WIFI_STA);
-  clearMacFromOtherCorners(baseMac);
-  for (int i=0;i<6;i++) cornerMacs[idx][i] = baseMac[i];
-  cornerAssigned[idx] = true;
-  prefs.begin("map", false);
-  prefs.putBytes(("mac"+String(idx)).c_str(), cornerMacs[idx], 6);
-  prefs.end();
-  mapVersion++;
-  // audio feedback
-  beep();
-}
-
-// Prefer corner that matches HUB MAC (so Local->corner maps correctly after assign local)
-int getAssignedCorner() {
-    uint8_t baseMac[6];
-    esp_read_mac(baseMac, ESP_MAC_WIFI_STA);
-
-    // check for corner that equals hub MAC
     for (int i = 0; i < 4; i++) {
-        if (memcmp(cornerMacs[i], baseMac, 6) == 0) return i;
-    }
-    // fallback: return first non-zero assigned corner
-    for (int i = 0; i < 4; i++) {
-        bool allZero = true;
-        for (int b = 0; b < 6; b++) {
-            if (cornerMacs[i][b] != 0x00) { allZero = false; break; }
+        if (memcmp(cornerMacs[i], mac, 6) == 0) {
+            memset(cornerMacs[i], 0, 6);
+            cornerAssigned[i] = false;
+            prefs.begin("map", false);
+            prefs.putBytes(("mac" + String(i)).c_str(), cornerMacs[i], 6);
+            prefs.end();
         }
-        if (!allZero) return i;
     }
-    return -1; // no assigned corner
 }
 
-// Convert internal kg to displayed unit
+void beep() {
+    const int ch = 0;
+    ledcWriteTone(ch, 3000);
+    ledcWrite(ch, 220);
+    delay(120);
+    ledcWriteTone(ch, 0);
+}
+
+void assignCornerMacFromString(int idx, const String &s) {
+    uint8_t mac[6];
+    if (!parseMacStringToBytes(s, mac)) return;
+    clearMacFromOtherCorners(mac);
+
+    memcpy(cornerMacs[idx], mac, 6);
+    cornerAssigned[idx] = true;
+
+    prefs.begin("map", false);
+    prefs.putBytes(("mac" + String(idx)).c_str(), mac, 6);
+    prefs.end();
+
+    mapVersion++;
+    beep();
+}
+
+void assignCornerMacFromLocal(int idx) {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    clearMacFromOtherCorners(mac);
+
+    memcpy(cornerMacs[idx], mac, 6);
+    cornerAssigned[idx] = true;
+
+    prefs.begin("map", false);
+    prefs.putBytes(("mac" + String(idx)).c_str(), mac, 6);
+    prefs.end();
+
+    mapVersion++;
+    beep();
+}
+
+int getAssignedCorner() {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+
+    // Exact match
+    for (int i = 0; i < 4; i++)
+        if (memcmp(cornerMacs[i], mac, 6) == 0) return i;
+
+    // Fallback: first non-zero slot
+    for (int i = 0; i < 4; i++)
+        for (int b = 0; b < 6; b++)
+            if (cornerMacs[i][b] != 0) return i;
+
+    return -1;
+}
+
+
+// ============================================================================
+//  UNIT HELPER WRAPPERS
+// ============================================================================
+
 float toDisplayWeight(float kg) {
-    if (unitMode == UNIT_KG) return kg;
-    return kg * LB_FACTOR;
+    return (unitMode == UNIT_KG) ? kg : kg * LB_FACTOR;
 }
 
 const char* unitLabel() {
     return (unitMode == UNIT_KG) ? "kg" : "lb";
 }
 
-// getCalibratedKg - wrapper (cornerWeights[] already holds calibrated kg values)
 float getCalibratedKg(int idx) {
-    return cornerWeights[idx];
+    return cornerWeights[idx] - globalTare[idx];
 }
 
-// ---------------- Web pages ----------------
+// ============================================================================
+//  IDENTIFY LOGIC
+// ============================================================================
+
+void startIdentifyForCorner(int idx) {
+    if (idx < 0 || idx > 3) return;
+
+    identifyTarget       = idx;
+    pendingIdentifyIndex = -1;
+    identPending         = false;
+    pendingMac           = "";
+    identifyStartMillis  = millis();
+    discoveryMode        = true;
+
+    M5.Display.fillScreen(BLACK);
+    M5.Display.setTextColor(YELLOW);
+    M5.Display.setTextSize(2);
+    M5.Display.setCursor(10, 40);
+    M5.Display.printf("Identifying %s...", cornerNames[idx]);
+
+    cs_firstDraw = true;
+    hubMode      = MODE_CORNER_SELECT;
+
+    ledcWriteTone(0, 2000);
+    delay(80);
+    ledcWriteTone(0, 0);
+}
+
+bool isLocalMac(const String &s) {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    return s.equalsIgnoreCase(macToString(mac));
+}
+
+
+// ============================================================================
+//  HUB CALIBRATION WRAPPER
+// ============================================================================
+
+float hubCalibratedKg() {
+    if (isnan(hubSmoothed)) return NAN;
+    return hubCal.apply(hubSmoothed);
+}
+
+// ============================================================================
+// WEB PAGES
+// ============================================================================
 
 String makeRootPage() {
-  // Note: JS will query /units on load to set UI state correctly
   String p = R"rawliteral(
-  <!doctype html><html><head><meta charset='utf-8'><title>Race Scales Hub</title>
-  <style>body{font-family:sans-serif;background:#111;color:#eee;text-align:center}table{margin:auto;border-collapse:collapse}td,th{padding:6px 12px;border:1px solid #333}a{color:#6cf}button{padding:6px 8px;margin-left:8px}</style>
-  <script>
-    async function refresh(){ const r=await fetch('/data'); const j=await r.json();
-      document.getElementById('fl').innerText=j.fl.toFixed(1);
-      document.getElementById('fr').innerText=j.fr.toFixed(1);
-      document.getElementById('rl').innerText=j.rl.toFixed(1);
-      document.getElementById('rr').innerText=j.rr.toFixed(1);
-      document.getElementById('total').innerText=j.total.toFixed(1);
-      document.getElementById('front').innerText=j.front.toFixed(1)+'%';
-      document.getElementById('rear').innerText=j.rear.toFixed(1)+'%';
-      document.getElementById('cross').innerText=j.cross.toFixed(1)+'%';
+<!doctype html>
+<html>
+<head>
+<meta charset='utf-8'>
+<title>Race Scales Hub</title>
+<style>
+  body { font-family:sans-serif; background:#111; color:#eee; text-align:center; }
+  table { margin:auto; border-collapse:collapse; }
+  td, th { padding:6px 12px; border:1px solid #333; }
+  a { color:#6cf; font-size:18px; }
+  button { padding:6px 8px; margin-left:8px; }
+</style>
+
+<script>
+  // User clicked "Corner Setup"
+  async function enterSetup() {
+    try {
+      await fetch('/mode?enter_setup=1');
+      window.location = '/setup';
+    } catch (e) {}
+  }
+
+  // Periodic data refresh
+  async function refresh() {
+    try {
+      const r = await fetch('/data');
+      if (!r.ok) return;
+      const j = await r.json();
+
+      document.getElementById('fl').innerText = (j.fl === "NC" ? "NC" : j.fl.toFixed(1));
+      document.getElementById('fr').innerText = (j.fr === "NC" ? "NC" : j.fr.toFixed(1));
+      document.getElementById('rl').innerText = (j.rl === "NC" ? "NC" : j.rl.toFixed(1));
+      document.getElementById('rr').innerText = (j.rr === "NC" ? "NC" : j.rr.toFixed(1));
+
+      document.getElementById('total').innerText = j.total.toFixed(1);
+
+      document.getElementById('frontpct').innerText     = j.front.toFixed(1);
+      document.getElementById('rearpct').innerText      = j.rear.toFixed(1);
+      document.getElementById('cross_fl_rr').innerText  = j.cross_fl_rr_pct.toFixed(1);
+      document.getElementById('cross_fr_rl').innerText  = j.cross_fr_rl_pct.toFixed(1);
+
+      document.getElementById('front_kg').innerText       = j.front_kg.toFixed(1);
+      document.getElementById('rear_kg').innerText        = j.rear_kg.toFixed(1);
+      document.getElementById('cross_fl_rr_kg').innerText = j.cross_fl_rr_kg.toFixed(1);
+      document.getElementById('cross_fr_rl_kg').innerText = j.cross_fr_rl_kg.toFixed(1);
+
       document.getElementById('unitLabel').innerText = j.unit_label;
-      document.getElementById('unitLabelSuffix').innerText = j.unit_label;
+
+    } catch (e) {}
+  }
+
+  // Detect mode change (device long-press A)
+  async function checkMode() {
+    try {
+      const r = await fetch('/mode');
+      if (!r.ok) return;
+      const j = await r.json();
+
+      if (j.mode === 'setup') {
+        if (location.pathname !== '/setup') location.href = '/setup';
+      } else {
+        if (location.pathname === '/setup') location.href = '/';
+      }
+    } catch (e) {}
+  }
+
+  // Toggle Units kg ↔ lb
+  async function toggleUnits() {
+    try {
+      const r = await fetch('/units');
+      if (!r.ok) return;
+
+      const j = await r.json();
+      const current = j.unit;
+
+      const next = (current === 'kg') ? 'lb' : 'kg';
+
+      await fetch('/set_units?u=' + next);
+      document.getElementById('unitLabel').innerText = next;
+
+    } catch (e) {
+      console.log("Unit toggle failed");
     }
-    async function checkMode(){
-      try {
-        const r = await fetch('/mode');
-        if (!r.ok) return;
-        const j = await r.json();
-        if (j.mode === 'setup') {
-          if (location.pathname !== '/setup') location.href = '/setup';
-        } else {
-          if (location.pathname === '/setup') location.href = '/';
-        }
-      } catch(e){ /* ignore */ }
-    }
-    async function loadUnits(){
-      try {
-        const r = await fetch('/units');
-        if (!r.ok) return;
-        const j = await r.json();
-        document.getElementById('unitLabel').innerText = j.unit;
-        const btn = document.getElementById('toggleUnit');
-        btn.innerText = (j.unit === 'kg') ? 'Switch to lb' : 'Switch to kg';
-      } catch(e){}
-    }
-    async function toggleUnit(){
-      try {
-        const current = document.getElementById('unitLabel').innerText || 'kg';
-        const target = (current === 'kg') ? 'lb' : 'kg';
-        await fetch('/set_units?u=' + target);
-        await loadUnits();
-        await refresh();
-      } catch(e){}
-    }
-    setInterval(refresh,1000);
-    setInterval(checkMode, 500);
-    window.onload=function(){ refresh(); checkMode(); loadUnits(); };
-  </script></head><body>
-  <h1>Race Scales Hub</h1>
-  <p>
-    <a href='/setup'>Corner Setup</a> |
-    <a href='/cal'>Calibration</a> |
-    <a href='/wifi'>Wi-Fi</a>
-     <span style="margin-left:12px">Unit: <strong id="unitLabel">kg</strong></span>
-     <button id="toggleUnit" onclick="toggleUnit()">Switch to lb</button>
-  </p>
-  <table><tr><th></th><th>Left</th><th>Right</th></tr>
+  }
+
+  setInterval(refresh, 1000);
+  setInterval(checkMode, 500);
+
+  window.onload = function() {
+    refresh();
+    checkMode();
+  };
+</script>
+
+</head>
+<body>
+
+<h1>Race Scales Hub</h1>
+
+<p>
+  <a href="#" onclick="enterSetup()">Corner Setup</a> |
+  <a href="/cal">Calibration</a> |
+  <a href="/wifi">Wi-Fi</a>
+
+  <button onclick="toggleUnits()" style="margin-left:12px">Toggle Units</button>
+  <span style="margin-left:8px">Current: <strong id="unitLabel">kg</strong></span>
+</p>
+
+<!-- CORNER READINGS TABLE -->
+<table>
+  <tr><th></th><th>Left</th><th>Right</th></tr>
   <tr><th>Front</th><td id='fl'>0.0</td><td id='fr'>0.0</td></tr>
   <tr><th>Rear</th><td id='rl'>0.0</td><td id='rr'>0.0</td></tr>
-  </table>
-  <p>Total: <span id='total'>0.0</span> <span id='unitLabelSuffix'>kg</span></p>
-  <p>Front: <span id='front'>0</span> | Rear: <span id='rear'>0</span> | Cross: <span id='cross'>0</span></p>
-  </body></html>
-  )rawliteral";
+  <tr><th>Total</th><td colspan="2" id="total">0.0</td></tr>
+</table>
+
+<!-- PERCENTAGES -->
+<p>
+  Front: <span id='frontpct'>0</span>% |
+  Rear: <span id='rearpct'>0</span>% |
+  Cross (FL+RR): <span id='cross_fl_rr'>0</span>% |
+  Cross (FR+RL): <span id='cross_fr_rl'>0</span>%
+</p>
+
+<!-- WEIGHT DETAILS -->
+<h3>Weight Details</h3>
+<p>
+  Front Weight: <span id='front_kg'>0.0</span> <span id='unitLabel'>kg</span><br>
+  Rear  Weight: <span id='rear_kg'>0.0</span> <span id='unitLabel'>kg</span><br>
+  Cross FL+RR:  <span id='cross_fl_rr_kg'>0.0</span> <span id='unitLabel'>kg</span><br>
+  Cross FR+RL:  <span id='cross_fr_rl_kg'>0.0</span> <span id='unitLabel'>kg</span>
+</p>
+
+</body>
+</html>
+)rawliteral";
   return p;
 }
 
 String makeSetupPage() {
-  String p = R"rawliteral(
-  <!doctype html><html><head><meta charset='utf-8'><title>Corner Setup</title>
-  <style>body{font-family:sans-serif;background:#111;color:#fff;text-align:center}button{margin:3px;padding:4px 8px}a{color:#6cf}</style>
-  <script>
-  async function list(){
+  return R"rawliteral(
+<!doctype html>
+<html>
+<head>
+<meta charset='utf-8'>
+<title>Corner Setup</title>
+<style>
+  body { font-family:sans-serif; background:#111; color:#eee; text-align:center; }
+  table { margin:auto; border-collapse:collapse; }
+  td, th { padding:6px 12px; border:1px solid #333; }
+  a { color:#6cf; font-size:18px; }
+  button { padding:6px 10px; margin:6px; }
+  #popup {
+    position:fixed; top:30%; left:50%; transform:translateX(-50%);
+    background:#222; padding:18px 25px; border:2px solid #6cf;
+    border-radius:10px; display:none; color:#fff; width:260px;
+  }
+</style>
+
+<script>
+let identifyActive = false;
+let identifyTimer = null;
+
+function showPopup(msg) {
+  let p = document.getElementById('popup');
+  p.innerText = msg;
+  p.style.display = 'block';
+}
+
+function hidePopup() {
+  document.getElementById('popup').style.display = 'none';
+}
+
+async function loadAssignments() {
+  try {
     const r = await fetch('/map');
     if (!r.ok) return;
     const j = await r.json();
-    let html='<table style="margin:auto"><tr><th>Corner</th><th>MAC</th><th>Action</th></tr>';
-    const names=['FL','FR','RL','RR'];
-    for(let i=0;i<4;i++){
-      html+='<tr><td>'+names[i]+'</td><td>'+(j[i]||'---')+'</td>';
-      html+='<td><button onclick="startIdentify('+i+')">Identify</button></td></tr>';
+
+    document.getElementById('fl_mac').innerText = j.fl || "(none)";
+    document.getElementById('fr_mac').innerText = j.fr || "(none)";
+    document.getElementById('rl_mac').innerText = j.rl || "(none)";
+    document.getElementById('rr_mac').innerText = j.rr || "(none)";
+
+  } catch(e) {}
+}
+
+async function identify(corner) {
+  identifyActive = true;
+  showPopup("Identifying…\nMove weight or press B on device");
+
+  await fetch('/identify_start?c=' + corner);
+  setTimeout(checkIdentifyStatus, 900);
+}
+
+async function checkIdentifyStatus() {
+  if (!identifyActive) return;
+
+  try {
+    const r = await fetch('/identify_status');
+    const t = await r.text();
+
+    if (t.startsWith("WAIT")) {
+      showPopup("Waiting for scale signal…");
+      identifyTimer = setTimeout(checkIdentifyStatus, 900);
+      return;
     }
-    html+='</table>';
-    document.getElementById('map').innerHTML = html;
-  }
 
-  async function startIdentify(idx){
-    let r = await fetch('/identify_start?c='+idx);
-    let res = await r.text();
-    if (!res.startsWith('OK')) { alert('Identify start failed: ' + res); return; }
-    alert('Identify started for ' + ['FL','FR','RL','RR'][idx] + '. Now step on the corner scale or press identify on the node.');
-    let attempts = 0;
-    while (attempts < 25) {
-      await new Promise(r => setTimeout(r, 500));
-      let s = await fetch('/identify_status');
-      let t = await s.text();
-      if (t === 'WAIT') { attempts++; continue; }
-      if (t.startsWith('ERR')) { alert('Identify error: ' + t); break; }
-      // assign returned MAC
-      await fetch('/assign?c=' + idx + '&m=' + encodeURIComponent(t));
-      alert('Assigned MAC ' + t + ' to ' + ['FL','FR','RL','RR'][idx]);
-      break;
+    if (t.startsWith("DONE:")) {
+      let mac = t.substring(5);
+      showPopup("Scale detected:\n" + mac);
+      identifyActive = false;
+      loadAssignments();
+      setTimeout(hidePopup, 1600);
+      return;
     }
-    if (attempts >= 25) alert('Identify timed out.');
+
+    if (t.startsWith("ERR:timeout")) {
+      showPopup("Timeout.\nNo activity detected.");
+      identifyActive = false;
+      setTimeout(hidePopup, 2000);
+      return;
+    }
+
+    // Other errors
+    showPopup("Identify failed:\n" + t);
+    identifyActive = false;
+    setTimeout(hidePopup, 2000);
+
+  } catch(e) {
+    showPopup("Communication error");
+    identifyActive = false;
+    setTimeout(hidePopup, 2000);
   }
+}
 
-  // AUTO-REFRESH MAP TABLE EVERY SECOND
-  setInterval(list, 1000);
+async function cancelIdentify() {
+  identifyActive = false;
+  hidePopup();
+  await fetch('/identify_cancel');
+}
 
-  // Listen for immediate map_version changes and refresh immediately
-  let lastMapVer = null;
-  async function pollMapVer(){
-    try {
-      const r = await fetch('/map_version');
-      if (!r.ok) return;
-      const j = await r.json();
-      if (lastMapVer === null) lastMapVer = j.v;
-      else if (j.v !== lastMapVer) {
-        lastMapVer = j.v;
-        list(); // immediate refresh on change
-      }
-    } catch(e){}
-  }
-  setInterval(pollMapVer, 400);
+async function checkMode() {
+  try {
+    const r = await fetch('/mode');
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j.mode !== 'setup') location.href = '/';
+  } catch(e) {}
+}
 
-  window.onload = list;
-</script></head><body>
-  <h1>Corner Setup</h1>
-  <div id='map'></div>
-  <p><a href='/'>Back</a></p>
-  </body></html>
-  )rawliteral";
-  return p;
+setInterval(loadAssignments, 1500);
+setInterval(checkMode, 600);
+
+window.onload = () => {
+  loadAssignments();
+  checkMode();
+};
+</script>
+
+</head>
+<body>
+
+<div id="popup"></div>
+
+<h1>Corner Setup</h1>
+<p><a href="/">Return to Main</a></p>
+
+<table>
+<tr><th>Corner</th><th>MAC Address</th><th>Action</th></tr>
+
+<tr><td>FL</td><td id="fl_mac">(none)</td>
+    <td><button onclick="identify(0)">Identify</button></td></tr>
+
+<tr><td>FR</td><td id="fr_mac">(none)</td>
+    <td><button onclick="identify(1)">Identify</button></td></tr>
+
+<tr><td>RL</td><td id="rl_mac">(none)</td>
+    <td><button onclick="identify(2)">Identify</button></td></tr>
+
+<tr><td>RR</td><td id="rr_mac">(none)</td>
+    <td><button onclick="identify(3)">Identify</button></td></tr>
+
+</table>
+
+<p>
+  <button onclick="cancelIdentify()" style="background:#500;color:#fff">
+    Cancel Identify
+  </button>
+</p>
+
+</body>
+</html>
+)rawliteral";
 }
 
 String makeCalPage() {
-  String p = R"rawliteral(
-  <!doctype html>
-  <html>
-  <head>
-    <meta charset='utf-8'>
-    <title>Calibration</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-      body { font-family: system-ui, -apple-system, Roboto, sans-serif; background:#111; color:#fff; text-align:center; margin:0; padding:12px; }
-      .wrap { max-width:900px; margin:0 auto; }
-      h1 { margin:6px 0 12px; font-size:20px; }
-      table { width:100%; border-collapse:collapse; margin:10px 0; }
-      th, td { padding:8px 6px; border:1px solid #333; font-size:14px; }
-      th { background:#1a1a1a; text-align:left; }
-      input[type=text] { padding:6px; width:70px; }
-      button { padding:6px 8px; margin:2px; }
-      .small { font-size:12px; color:#ccc; }
-      .assigned { color:#6f6; font-weight:bold; }
-      .unassigned { color:#f66; font-weight:bold; }
-      .footer { margin-top:10px; }
-      @media (min-width:600px) { th, td { font-size:15px; } }
-    </style>
-  </head>
-  <body>
-    <div class="wrap">
-      <h1>Calibration (per-node)</h1>
-      <div id="status" class="small">Loading...</div>
-      <div id="caltable">...</div>
-      <p class="footer"><a href="/">Back</a></p>
-    </div>
+  return R"PAGE(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<style>
+body{font-family:Arial;margin:20px;}
+.card{border:1px solid #ccc;padding:15px;margin-bottom:15px;border-radius:10px;}
+.mac{font-weight:bold;font-size:18px;}
+.corner{color:#888;font-size:14px;}
+label{font-size:14px;}
+button{padding:8px 12px;margin:4px;}
+input{padding:6px;}
+</style>
+</head>
 
-  <script>
-  async function loadCal() {
-    document.getElementById('status').innerText = 'Loading...';
-    try {
-      const r = await fetch('/cal_get');
-      if (!r.ok) { document.getElementById('status').innerText = 'Failed to load'; return; }
-      const arr = await r.json();
-      if (!Array.isArray(arr) || arr.length === 0) {
-        document.getElementById('caltable').innerHTML = '<p class=\"small\">No calibrated nodes yet. Step on each node or wait for data to appear.</p>';
-        document.getElementById('status').innerText = '';
-        return;
-      }
+<body>
+<h2>Scale Calibration</h2>
+<div id='list'>Loading...</div>
 
-      let html = '<table><thead><tr><th>MAC</th><th>Assigned</th><th>Slope</th><th>Intercept</th><th>Span (kg)</th><th>Actions</th></tr></thead><tbody>';
-      for (let i=0;i<arr.length;i++) {
-        const node = arr[i];
-        const mac = node.mac;
-        const san = node.san || mac.replace(/[:\-]/g,'').toUpperCase();
-        const assigned = node.assigned || 'UNASSIGNED';
-        html += '<tr>';
-        html += '<td>' + mac + '</td>';
-        html += '<td>' + (assigned === 'UNASSIGNED' ? '<span class=\"unassigned\">UNASSIGNED</span>' : '<span class=\"assigned\">' + assigned + '</span>') + '</td>';
-        html += '<td id=\"s_' + san + '\">' + Number(node.s).toFixed(6) + '</td>';
-        html += '<td id=\"i_' + san + '\">' + Number(node.i).toFixed(6) + '</td>';
-        html += '<td><input id=\"w_' + san + '\" placeholder=\"kg\" type=\"text\"></td>';
-        html += '<td>';
-        html += '<button onclick=\"doZero(\\'' + mac + '\\',\\'' + san + '\\')\">Zero</button>';
-        html += '<button onclick=\"doSpan(\\'' + mac + '\\',\\'' + san + '\\')\">Span</button>';
-        html += '<button onclick=\"doReset(\\'' + mac + '\\',\\'' + san + '\\')\">Reset</button>';
-        html += '</td>';
-        html += '</tr>';
-      }
-      html += '</tbody></table>';
-      document.getElementById('caltable').innerHTML = html;
-      document.getElementById('status').innerText = '';
-    } catch (e) {
-      document.getElementById('status').innerText = 'Error: ' + e.message;
-    }
-  }
+<script>
+function load() {
+  fetch('/cal_get')
+    .then(r=>r.json())
+    .then(list=>{
+      let html = '';
+      list.forEach(dev=>{
+        let safe = dev.mac.replace(/:/g,'_');  // *** FIXED ID ***
 
-  async function doZero(mac, san) {
-    if (!confirm('Capture zero for ' + mac + '? Ensure the node is unloaded then press OK.')) return;
-    document.getElementById('status').innerText = 'Capturing zero...';
-    const r = await fetch('/cal_zero?mac=' + encodeURIComponent(mac));
-    const t = await r.text();
-    alert(t);
-    await loadCal();
-  }
+        html += '<div class="card">';
+        html += '<div class="mac">'+ dev.mac +'</div>';
+        html += '<div class="corner">Corner: '+ dev.corner + (dev.isHub?' (Hub)':'') +'</div><br>';
 
-  async function doSpan(mac, san) {
-    const el = document.getElementById('w_' + san);
-    const w = el ? el.value.trim() : '';
-    if (!w) { alert('Enter span known mass in kg'); return; }
-    if (isNaN(Number(w))) { alert('Span must be a number (kg)'); return; }
-    document.getElementById('status').innerText = 'Applying span...';
-    const r = await fetch('/cal_span?mac=' + encodeURIComponent(mac) + '&w=' + encodeURIComponent(w));
-    const t = await r.text();
-    alert(t);
-    await loadCal();
-  }
+        html += '<button onclick="zero(\''+dev.mac+'\')">Zero</button>';
 
-  async function doReset(mac, san) {
-    if (!confirm('Reset calibration for ' + mac + '?')) return;
-    document.getElementById('status').innerText = 'Resetting...';
-    const r = await fetch('/cal_reset?mac=' + encodeURIComponent(mac));
-    const t = await r.text();
-    alert(t);
-    await loadCal();
-  }
+        html += '<input id="w'+dev.mac+'" type="number" step="0.1" placeholder="Weight kg">';
+        html += '<button onclick="span(\''+dev.mac+'\')">Span</button>';
 
-  // refresh periodically so new nodes appear when they send data
-  setInterval(loadCal, 2000);
-  window.addEventListener('load', loadCal);
-  </script>
-  </body>
-  </html>
-  )rawliteral";
-  return p;
+        html += '<button onclick="resetCal(\''+dev.mac+'\')">Reset</button>';
+
+        html += '</div>';
+      });
+      document.getElementById('list').innerHTML = html;
+    });
+}
+
+function zero(mac) {
+  fetch('/cal_zero?mac='+mac).then(r=>r.text()).then(alert);
+}
+
+function span(mac) {
+  let safe = mac.replace(/:/g,'_');   // *** FIX ***
+  let w = document.getElementById('w_'+safe).value;
+  if (!w) { alert('Enter weight'); return; }
+  fetch('/cal_span?mac='+mac+'&w='+w).then(r=>r.text()).then(alert);
+}
+
+function resetCal(mac) {
+  fetch('/cal_reset?mac='+mac).then(r=>r.text()).then(alert);
+}
+
+load();
+</script>
+
+</body>
+</html>
+)PAGE";
 }
 
 String makeWifiPage() {
   String p = R"rawliteral(
-  <!doctype html><html><head><meta charset='utf-8'><title>Wi-Fi Setup</title></head><body style='background:#111;color:#fff;font-family:sans-serif;text-align:center'>
+<!doctype html>
+<html>
+<head>
+  <meta charset='utf-8'>
+  <title>Wi-Fi Setup</title>
+</head>
+<body style='background:#111;color:#fff;font-family:sans-serif;text-align:center'>
   <h1>Wi-Fi Setup</h1>
   <form action='/savewifi' method='post'>
     <p>SSID: <input name='ssid' /></p>
@@ -628,90 +910,246 @@ String makeWifiPage() {
     <p><input type='submit' value='Save and Connect' /></p>
   </form>
   <p><a href='/'>Back</a></p>
-  </body></html>
+</body>
+</html>
   )rawliteral";
   return p;
 }
 
-// ---------------- Web handlers ----------------
+// ============================================================================
+// WEB HANDLERS
+// ============================================================================
 
-void handleRoot() { server.send(200, "text/html", makeRootPage()); }
+void handleRoot() {
+  server.send(200, "text/html", makeRootPage());
+}
 
+bool webCornerSetupActive = false;
+
+// --------------------------------------------------------
+//  /mode  → JSON mode report and optional mode change
+// --------------------------------------------------------
 void handleMode() {
-  String m = "main";
-  if (hubMode == MODE_CORNER_SELECT) m = "setup";
-  else if (hubMode == MODE_DIAG) m = "diag";
-  String out = "{\"mode\":\"" + m + "\"}";
-  server.send(200, "application/json", out);
+
+    // Accept both ?set=setup AND ?enter_setup=1
+    bool reqSetup = false;
+    bool reqMain  = false;
+
+    if (server.hasArg("enter_setup") && server.arg("enter_setup") == "1") {
+        reqSetup = true;
+    }
+
+    String set = server.arg("set");
+    if (set == "setup") reqSetup = true;
+    if (set == "main")  reqMain  = true;
+
+    // Enter setup
+if (reqSetup) {
+    hubMode = MODE_CORNER_SELECT;
+    webCornerSetupActive = true;
+
+    prefs.begin(PREF_NS_UI, false);
+    prefs.putBool(KEY_CS, true);
+    prefs.end();
+
+    cs_firstDraw = true;
 }
 
+// Exit setup
+if (reqMain) {
+    hubMode = MODE_MAIN;
+    webCornerSetupActive = false;
+
+    prefs.begin(PREF_NS_UI, false);
+    prefs.putBool(KEY_CS, false);
+    prefs.end();
+
+    assigned_firstDraw = true;
+}
+
+    // Report current mode
+    String modeStr = (hubMode == MODE_CORNER_SELECT ? "setup" : "main");
+    server.send(200, "application/json", "{ \"mode\":\"" + modeStr + "\" }");
+}
+
+void handleTareGlobal() {
+  for (int i = 0; i < 4; i++) {
+    if (cornerAssigned[i]) {
+      globalTare[i] = cornerWeights[i];
+    } else {
+      globalTare[i] = 0.0f;
+    }
+  }
+  tareOffset = 0.0f;
+  server.send(200, "text/plain", "OK:global-tare");
+}
+
+// /data → full JSON for UI
 void handleData() {
-  // Use calibrated cornerWeights[] (we apply calibration on receive)
-  float fl_kg = getCalibratedKg(0);
-  float fr_kg = getCalibratedKg(1);
-  float rl_kg = getCalibratedKg(2);
-  float rr_kg = getCalibratedKg(3);
+    // -------------------------------------
+    // 1) Collect per-corner calibrated kg
+    // -------------------------------------
+    float kg[4] = {0, 0, 0, 0};
+    bool present[4] = {false, false, false, false};
 
-  float totalKg = fl_kg + fr_kg + rl_kg + rr_kg;
+    for (int i = 0; i < 4; i++) {
+        if (cornerAssigned[i] && isConnected(i)) {
+            kg[i] = getCalibratedKg(i);   // includes globalTare
+            present[i] = true;
+        }
+    }
 
-  float frontPct = (totalKg > 0.001f) ? ((fl_kg + fr_kg) / totalKg * 100.0f) : 0.0f;
-  float rearPct  = (totalKg > 0.001f) ? ((rl_kg + rr_kg) / totalKg * 100.0f) : 0.0f;
-  float crossPct = (totalKg > 0.001f) ? ((fl_kg + rr_kg) / totalKg * 100.0f) : 0.0f;
+    // -------------------------------------
+    // 2) Totals (internal kg)
+    // -------------------------------------
+    float frontKg = 0, rearKg = 0, totalKg = 0;
 
-  float out_fl    = toDisplayWeight(fl_kg);
-  float out_fr    = toDisplayWeight(fr_kg);
-  float out_rl    = toDisplayWeight(rl_kg);
-  float out_rr    = toDisplayWeight(rr_kg);
-  float out_total = toDisplayWeight(totalKg);
+    if (present[0]) { frontKg += kg[0]; totalKg += kg[0]; }  // FL
+    if (present[1]) { frontKg += kg[1]; totalKg += kg[1]; }  // FR
+    if (present[2]) { rearKg  += kg[2]; totalKg += kg[2]; }  // RL
+    if (present[3]) { rearKg  += kg[3]; totalKg += kg[3]; }  // RR
 
-  String json = "{";
-  json += "\"fl\":" + String(out_fl,1) + ",";
-  json += "\"fr\":" + String(out_fr,1) + ",";
-  json += "\"rl\":" + String(out_rl,1) + ",";
-  json += "\"rr\":" + String(out_rr,1) + ",";
-  json += "\"total\":" + String(out_total,1) + ",";
-  json += "\"front\":" + String(frontPct,1) + ",";
-  json += "\"rear\":" + String(rearPct,1) + ",";
-  json += "\"cross\":" + String(crossPct,1) + ",";
-  json += "\"unit_label\":\"" + String(unitLabel()) + "\"";
-  json += "}";
+    // -------------------------------------
+    // 3) Cross weights (internal kg)
+    // -------------------------------------
+    float crossFLRRKg = 0, crossFRRLKg = 0;
+    if (present[0]) crossFLRRKg += kg[0];
+    if (present[3]) crossFLRRKg += kg[3];
+    if (present[1]) crossFRRLKg += kg[1];
+    if (present[2]) crossFRRLKg += kg[2];
 
-  server.send(200, "application/json", json);
+    // -------------------------------------
+    // 4) Percentages (0 if total=0)
+    // -------------------------------------
+    float frontPct        = (totalKg > 0 ? (frontKg / totalKg * 100.0f) : 0);
+    float rearPct         = (totalKg > 0 ? (rearKg  / totalKg * 100.0f) : 0);
+    float crossFLRRPct    = (totalKg > 0 ? (crossFLRRKg / totalKg * 100.0f) : 0);
+    float crossFRRLPct    = (totalKg > 0 ? (crossFRRLKg / totalKg * 100.0f) : 0);
+
+    // -------------------------------------
+    // 5) Hub weight (always present)
+    // -------------------------------------
+    float hubKg = hubCalibratedKg();
+    if (isnan(hubKg)) hubKg = 0;
+
+    // -------------------------------------
+    // 6) Helper: convert kg → display units
+    // -------------------------------------
+    auto disp = [&](float kgVal) {
+        return toDisplayWeight(kgVal);
+    };
+
+    // -------------------------------------
+    // 7) Build JSON
+    // -------------------------------------
+    String out = "{";
+
+    // Unit label
+    out += "\"unit_label\":\"";
+    out += unitLabel();
+    out += "\"";
+
+    // Hub
+    out += ",\"hub\":";
+    out += String(disp(hubKg), 3);
+
+    // Corner fields (NC or number)
+    auto appendCorner = [&](const char *name, int idx) {
+        out += ",\"";
+        out += name;
+        out += "\":";
+
+        if (!present[idx])
+            out += "\"NC\"";
+        else
+            out += String(disp(kg[idx]), 3);
+    };
+
+    appendCorner("fl", 0);
+    appendCorner("fr", 1);
+    appendCorner("rl", 2);
+    appendCorner("rr", 3);
+
+    // Totals (display)
+    out += ",\"total\":";
+    out += String(disp(totalKg), 3);
+
+    // Front / Rear weights
+    out += ",\"front_kg\":";
+    out += String(disp(frontKg), 3);
+
+    out += ",\"rear_kg\":";
+    out += String(disp(rearKg), 3);
+
+    // Cross weights (display)
+    out += ",\"cross_fl_rr_kg\":";
+    out += String(disp(crossFLRRKg), 3);
+
+    out += ",\"cross_fr_rl_kg\":";
+    out += String(disp(crossFRRLKg), 3);
+
+    // Percentages
+    out += ",\"front\":";
+    out += String(frontPct, 3);
+
+    out += ",\"rear\":";
+    out += String(rearPct, 3);
+
+    out += ",\"cross_fl_rr_pct\":";
+    out += String(crossFLRRPct, 3);
+
+    out += ",\"cross_fr_rl_pct\":";
+    out += String(crossFRRLPct, 3);
+
+    out += "}";
+
+    server.send(200, "application/json", out);
 }
 
-void handleStart(){ discoveryMode=true; server.send(200,"text/plain","ok"); }
-void handleStop(){ discoveryMode=false; server.send(200,"text/plain","ok"); }
+void handleStart() {
+  discoveryMode = true;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleStop() {
+  discoveryMode = false;
+  server.send(200, "text/plain", "ok");
+}
 
 // include pending captured MAC for UI (so web shows the pending MAC until confirmed)
 void handleMap() {
-  String out = "[";
-  for (int i=0;i<4;i++) {
-    bool allZero = true;
-    for (int b=0;b<6;b++) {
-      if (cornerMacs[i][b] != 0x00) { allZero = false; break; }
-    }
-    if (!allZero) {
-      char buf[32];
-      sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
-              cornerMacs[i][0],cornerMacs[i][1],cornerMacs[i][2],
-              cornerMacs[i][3],cornerMacs[i][4],cornerMacs[i][5]);
-      out += String("\"") + String(buf) + String("\"");
-    } else {
-      // show pending captured MAC if it's for this corner
-      if (identPending && pendingIdentifyIndex == i && pendingMac.length() > 0) {
-        out += String("\"") + pendingMac + String("\"");
-      } else {
-        out += "null";
-      }
-    }
-    if (i<3) out += ",";
-  }
-  out += "]";
+  String out = "{";
+
+  auto add = [&](const char* key, int idx) {
+    out += "\"";
+    out += key;
+    out += "\":\"";
+
+    char buf[32];
+    sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
+            cornerMacs[idx][0], cornerMacs[idx][1], cornerMacs[idx][2],
+            cornerMacs[idx][3], cornerMacs[idx][4], cornerMacs[idx][5]);
+
+    out += buf;
+    out += "\"";
+  };
+
+  add("fl", 0);
+  out += ",";
+  add("fr", 1);
+  out += ",";
+  add("rl", 2);
+  out += ",";
+  add("rr", 3);
+
+  out += "}";
   server.send(200, "application/json", out);
 }
 
 void handleMapVersion() {
-  String out = "{\"v\":" + String((unsigned long)mapVersion) + "}";
+  String out = "{\"v\":";
+  out += String((unsigned long)mapVersion);
+  out += "}";
   server.send(200, "application/json", out);
 }
 
@@ -754,176 +1192,230 @@ static String normalizeMacParam(const String &param) {
   }
 }
 
+static const char *HUBCAL_NS = "hubcal";
+
+void saveHubCalibration() {
+  prefs.begin(HUBCAL_NS, false);
+  prefs.putFloat("slope", hubCal.getSlope());
+  prefs.putFloat("inter", hubCal.getIntercept());
+  prefs.end();
+}
+
+void loadHubCalibration() {
+  prefs.begin(HUBCAL_NS, true);
+  float s = prefs.getFloat("slope", 1.0f);
+  float i = prefs.getFloat("inter", 0.0f);
+  prefs.end();
+  hubCal.importCal(s, i);
+}
+
 void handleCalZero() {
-  if (!server.hasArg("mac")) { server.send(400,"text/plain","ERR:missing mac"); return; }
-  String macParam = normalizeMacParam(server.arg("mac"));
-  if (macParam.length() < 12) { server.send(400,"text/plain","ERR:bad mac"); return; }
-
-  // Try to find a reading for this mac (search assigned corners)
-  float lastReading = NAN;
-  for (int i=0;i<4;i++) {
-    char buf[32];
-    sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
-            cornerMacs[i][0],cornerMacs[i][1],cornerMacs[i][2],
-            cornerMacs[i][3],cornerMacs[i][4],cornerMacs[i][5]);
-    String cm = String(buf);
-    if (cm.equalsIgnoreCase(macParam)) {
-      lastReading = cornerWeights[i]; // note: cornerWeights[] are calibrated values; acceptable baseline
-      break;
-    }
-  }
-
-  if (isnan(lastReading)) {
-    server.send(400,"text/plain","ERR:no-reading-for-mac");
+  if (!server.hasArg("mac")) {
+    server.send(400, "text/plain", "ERR:missing mac");
     return;
   }
 
-  String smac = macSanitize(macParam);
-  // remove existing transient for this mac
-  for (size_t i=0;i<calTransients.size();) {
-    if (calTransients[i].mac == smac) calTransients.erase(calTransients.begin() + i);
-    else ++i;
-  }
-  CalTransient t; t.mac = smac; t.zeroRaw = lastReading; t.haveZero = true;
-  calTransients.push_back(t);
+  String macStr = server.arg("mac");
+  Serial.printf("[CalZero] Raw MAC received: '%s'\n", macStr.c_str());
 
-  server.send(200,"text/plain","OK:zero-captured");
+  // Local hub scale?
+  if (isLocalMac(macStr)) {
+    if (isnan(hubSmoothed)) {
+      server.send(400, "text/plain", "ERR:no local reading");
+      return;
+    }
+
+    hubCal.captureZero(hubSmoothed);
+    saveHubCalibration();
+    server.send(200, "text/plain", "OK:zero-hub");
+    return;
+  }
+
+  // Remote node: send 'Z' command
+  uint8_t mac[6];
+  if (!parseMacStringToBytes(macStr, mac)) {
+    server.send(400, "text/plain", "ERR:bad mac");
+    return;
+  }
+
+  uint8_t cmd = 'Z';
+  esp_now_send(mac, &cmd, 1);
+
+  server.send(200, "text/plain", "OK:zero-sent");
 }
 
 void handleCalSpan() {
-  if (!server.hasArg("mac") || !server.hasArg("w")) { server.send(400,"text/plain","ERR:missing"); return; }
-  String macParam = normalizeMacParam(server.arg("mac"));
-  float known = server.arg("w").toFloat();
-  if (macParam.length() < 12) { server.send(400,"text/plain","ERR:bad mac"); return; }
-  String smac = macSanitize(macParam);
-
-  // find transient zero
-  bool found = false;
-  float zeroRaw = 0.0f;
-  for (size_t i=0;i<calTransients.size();++i) {
-    if (calTransients[i].mac == smac && calTransients[i].haveZero) {
-      found = true;
-      zeroRaw = calTransients[i].zeroRaw;
-      calTransients.erase(calTransients.begin() + i);
-      break;
-    }
+  if (!server.hasArg("mac") || !server.hasArg("w")) {
+    server.send(400, "text/plain", "ERR:missing args");
+    return;
   }
-  if (!found) { server.send(400,"text/plain","ERR:no-zero"); return; }
 
-  // find current span reading (from assigned corner)
-  float spanRaw = NAN;
-  for (int i=0;i<4;i++) {
-    char buf[32];
-    sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
-            cornerMacs[i][0],cornerMacs[i][1],cornerMacs[i][2],
-            cornerMacs[i][3],cornerMacs[i][4],cornerMacs[i][5]);
-    String cm = String(buf);
-    if (cm.equalsIgnoreCase(macParam)) {
-      spanRaw = cornerWeights[i];
-      break;
-    }
+  String macStr  = server.arg("mac");
+  float knownKg  = server.arg("w").toFloat();
+
+  if (knownKg <= 0) {
+    server.send(400, "text/plain", "ERR:bad weight");
+    return;
   }
-  if (isnan(spanRaw)) { server.send(400,"text/plain","ERR:no-reading-for-span"); return; }
 
-  // convert known weight to kg if UI is lb
-  float knownKg = (unitMode == UNIT_KG) ? known : (known / LB_FACTOR);
+  // Local hub scale?
+  if (isLocalMac(macStr)) {
+    if (isnan(hubSmoothed)) {
+      server.send(400, "text/plain", "ERR:no local reading");
+      return;
+    }
 
-  if (fabs(spanRaw - zeroRaw) < 1e-6f) { server.send(400,"text/plain","ERR:bad-span-reading"); return; }
+    if (hubCal.captureSpan(hubSmoothed, knownKg)) {
+      saveHubCalibration();
+      server.send(200, "text/plain", "OK:span-hub");
+    } else {
+      server.send(400, "text/plain", "ERR:span-hub");
+    }
+    return;
+  }
 
-  float slope = knownKg / (spanRaw - zeroRaw);
-  float intercept = -slope * zeroRaw;
+  // Remote node: send 'S' + float
+  uint8_t mac[6];
+  if (!parseMacStringToBytes(macStr, mac)) {
+    server.send(400, "text/plain", "ERR:bad mac");
+    return;
+  }
 
-  if (!isfinite(slope) || fabs(slope) > 10000.0f) { server.send(400,"text/plain","ERR:bad-slope"); return; }
+  uint8_t pkt[1 + sizeof(float)];
+  pkt[0] = 'S';
+  memcpy(pkt + 1, &knownKg, sizeof(float));
 
-  // convert sanitized back to colon form for storage keys
-  String macSan = smac;
-  char buf2[32];
-  if (macSan.length() == 12) {
-    sprintf(buf2, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
-      macSan.charAt(0),macSan.charAt(1), macSan.charAt(2),macSan.charAt(3), macSan.charAt(4),macSan.charAt(5),
-      macSan.charAt(6),macSan.charAt(7), macSan.charAt(8),macSan.charAt(9), macSan.charAt(10),macSan.charAt(11));
-  } else strcpy(buf2, macParam.c_str());
+  esp_now_send(mac, pkt, sizeof(pkt));
 
-  saveCalibrationForMac(String(buf2), slope, intercept);
-  server.send(200,"text/plain","OK:calibrated");
+  server.send(200, "text/plain", "OK:span-sent");
 }
 
 void handleCalReset() {
-  if (!server.hasArg("mac")) { server.send(400,"text/plain","ERR:missing mac"); return; }
-  String macParam = normalizeMacParam(server.arg("mac"));
-  if (macParam.length() < 12) { server.send(400,"text/plain","ERR:bad mac"); return; }
+  if (!server.hasArg("mac")) {
+    server.send(400, "text/plain", "ERR:missing mac");
+    return;
+  }
 
-  removeCalibrationForMac(macParam);
-  server.send(200,"text/plain","OK:reset");
+  String macStr = server.arg("mac");
+
+  if (isLocalMac(macStr)) {
+    hubCal.reset();
+    saveHubCalibration();
+    server.send(200, "text/plain", "OK:reset-hub");
+    return;
+  }
+
+  uint8_t mac[6];
+  if (!parseMacStringToBytes(macStr, mac)) {
+    server.send(400, "text/plain", "ERR:bad mac");
+    return;
+  }
+
+  uint8_t cmd = 'R';
+  esp_now_send(mac, &cmd, 1);
+
+  server.send(200, "text/plain", "OK:reset-sent");
+}
+
+String cornerNameForMac(const uint8_t *mac) {
+  for (int i = 0; i < 4; i++) {
+    if (cornerAssigned[i] && memcmp(cornerMacs[i], mac, 6) == 0) {
+      return cornerNames[i];
+    }
+  }
+  return "Unassigned";
 }
 
 void handleCalGet() {
-  // Return JSON array: [{ mac:"AA:BB:...", san:"AABB...", s:..., i:..., assigned:"FL" }, ...]
-  std::vector<String> nodes = listCalibratedNodes(); // sanitized list
-  String out = "[";
+  DynamicJsonDocument doc(2048);
+  JsonArray arr = doc.to<JsonArray>();
 
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    String san = nodes[i];
-    char macBuf[32];
-    if (san.length() == 12) {
-      sprintf(macBuf, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
-              san.charAt(0),san.charAt(1), san.charAt(2),san.charAt(3),
-              san.charAt(4),san.charAt(5), san.charAt(6),san.charAt(7),
-              san.charAt(8),san.charAt(9), san.charAt(10),san.charAt(11));
-    } else {
-      // fallback - shouldn't happen usually
-      strncpy(macBuf, san.c_str(), sizeof(macBuf)); macBuf[sizeof(macBuf)-1]=0;
+  // 1. Hub entry
+  uint8_t hubmac[6];
+  esp_read_mac(hubmac, ESP_MAC_WIFI_STA);
+  String hubMacStr = macToString(hubmac);
+
+  JsonObject hubObj = arr.createNestedObject();
+  hubObj["mac"]    = hubMacStr;
+  hubObj["corner"] = cornerNameForMac(hubmac);
+  hubObj["isHub"]  = true;
+
+  // 2. Node entries
+  prefs.begin("cal", true);
+  String nodes = prefs.getString(calNodesKey().c_str(), "");
+  prefs.end();
+
+  if (nodes.length() > 0) {
+    int start = 0;
+    while (start < nodes.length()) {
+      int comma = nodes.indexOf(',', start);
+      if (comma < 0) comma = nodes.length();
+
+      String smac = nodes.substring(start, comma);
+      start = comma + 1;
+
+      uint8_t mac[6];
+      if (!parseMacStringToBytes(smac, mac)) continue;
+
+      JsonObject obj = arr.createNestedObject();
+      obj["mac"]    = smac;
+      obj["corner"] = cornerNameForMac(mac);
+      obj["isHub"]  = false;
     }
-    String macStr = String(macBuf);
-
-    float s,i_val;
-    loadCalibrationForMac(macStr, s, i_val);
-
-    // determine assignment (FL/FR/RL/RR/UNASSIGNED)
-    String assign = "UNASSIGNED";
-    for (int j=0;j<4;j++) {
-      char buf2[32];
-      sprintf(buf2, "%02X:%02X:%02X:%02X:%02X:%02X",
-              cornerMacs[j][0],cornerMacs[j][1],cornerMacs[j][2],
-              cornerMacs[j][3],cornerMacs[j][4],cornerMacs[j][5]);
-      if (String(buf2).equalsIgnoreCase(macStr)) {
-        assign = String(cornerNames[j]);
-        break;
-      }
-    }
-
-    out += "{\"mac\":\"" + macStr + "\",";
-    out += "\"san\":\"" + san + "\",";
-    out += "\"s\":" + String(s,6) + ",";
-    out += "\"i\":" + String(i_val,6) + ",";
-    out += "\"assigned\":\"" + assign + "\"}";
-    if (i + 1 < nodes.size()) out += ",";
   }
 
-  out += "]";
+  String out;
+  serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
-// ---------------- End calibration handlers ----------------
+// -------------------------------------------------------------------
+//   Identify HTTP handlers
+// -------------------------------------------------------------------
 
-// Start identify (non-blocking)
+// ---------------------------------------------------------------------------
+// Unified exit from corner setup
+// ---------------------------------------------------------------------------
+void exitCornerSetupToMain() {
+    hubMode = MODE_MAIN;
+    webCornerSetupActive = false;
+
+    prefs.begin(PREF_NS_UI, false);
+    prefs.putBool(KEY_CS, false);
+    prefs.end();
+
+    cs_firstDraw       = true;
+    assigned_firstDraw = true;
+
+    drawMainLCD();
+}
+
 void handleIdentifyStart() {
-  if (!server.hasArg("c")) { server.send(400,"text/plain","ERR:missing corner"); return; }
+  if (!server.hasArg("c")) {
+    server.send(400, "text/plain", "ERR:missing corner");
+    return;
+  }
+
   int idx = server.arg("c").toInt();
-  if (idx < 0 || idx > 3) { server.send(400,"text/plain","ERR:bad corner"); return; }
+  if (idx < 0 || idx > 3) {
+    server.send(400, "text/plain", "ERR:bad corner");
+    return;
+  }
 
-  // only one identify at a time
-  if (identifyTarget >= 0 || identPending) { server.send(409,"text/plain","ERR:busy"); return; }
+  if (identifyTarget >= 0 || identPending) {
+    server.send(409, "text/plain", "ERR:busy");
+    return;
+  }
 
-  identifyTarget = idx;
-  pendingIdentifyIndex = -1;
-  identPending = false;
-  pendingMac = "";
-  identifyStartMillis = millis();
-  discoveryMode = true;
+  identifyTarget        = idx;
+  pendingIdentifyIndex  = -1;
+  pendingMac            = "";
+  identifyStartMillis   = millis();
+  identPending          = false;
+  discoveryMode         = true;
 
   Serial.printf("Identify started for corner %d\n", idx);
-  // show local identify message then draw corner select
+
   M5.Display.fillScreen(BLACK);
   M5.Display.setTextSize(2);
   M5.Display.setCursor(6,40);
@@ -931,120 +1423,189 @@ void handleIdentifyStart() {
   M5.Display.printf("Identifying %s...", cornerNames[idx]);
   delay(300);
 
-  // request a full redraw of corner select UI
   cs_firstDraw = true;
-  hubMode = MODE_CORNER_SELECT;
+  hubMode      = MODE_CORNER_SELECT;
   drawCornerSelectScreen();
 
-  server.send(200,"text/plain","OK:started");
+  server.send(200, "text/plain", "OK:started");
 }
 
 void handleIdentifyStatus() {
+
+  // -------------------------------------------------
+  // SUCCESS CASE (B-button or weight spike)
+  // -------------------------------------------------
   if (identPending && pendingMac.length() > 0) {
-    server.send(200,"text/plain", pendingMac);
-    return;
-  }
-  if (identifyTarget >= 0) {
-    if (millis() - identifyStartMillis > IDENTIFY_TIMEOUT_MS) {
-      identifyTarget = -1;
-      identPending = false;
-      pendingMac = "";
-      pendingIdentifyIndex = -1;
-      discoveryMode = false;
-      M5.Display.fillScreen(BLACK);
-      M5.Display.setCursor(6,40);
-      M5.Display.setTextSize(2);
-      M5.Display.setTextColor(RED);
-      M5.Display.println("Identify timeout");
-      delay(700);
-      cs_firstDraw = true;
-      drawCornerSelectScreen();
-      server.send(200,"text/plain","ERR:timeout");
-      return;
+
+    String out = "DONE:" + pendingMac;
+    server.send(200, "text/plain", out);
+
+    // Assign MAC to the selected corner
+    if (pendingIdentifyIndex >= 0) {
+        uint8_t macBytes[6];
+        parseMacStringToBytes(pendingMac, macBytes);
+
+        clearMacFromOtherCorners(macBytes);
+        memcpy(cornerMacs[pendingIdentifyIndex], macBytes, 6);
+        cornerAssigned[pendingIdentifyIndex] = true;
+
+        saveMap();
+        mapVersion++;
     }
-    server.send(200,"text/plain","WAIT");
+
+    // Clear identify state
+    identPending         = false;
+    pendingIdentifyIndex = -1;
+    pendingMac           = "";
+    identifyTarget       = -1;
+    discoveryMode        = false;
+
     return;
   }
-  server.send(200,"text/plain","ERR:none");
+
+  // -------------------------------------------------
+  // IDENTIFY STILL RUNNING
+  // -------------------------------------------------
+  if (identifyTarget >= 0) {
+
+    // Timeout?
+    if (millis() - identifyStartMillis > IDENTIFY_TIMEOUT_MS) {
+
+        identifyTarget       = -1;
+        identPending         = false;
+        pendingMac           = "";
+        pendingIdentifyIndex = -1;
+        discoveryMode        = false;
+
+        exitCornerSetupToMain();
+        server.send(200, "text/plain", "ERR:timeout");
+        return;
+    }
+
+    server.send(200, "text/plain", "WAIT");
+    return;
+  }
+
+  // -------------------------------------------------
+  // NO IDENTIFY ACTIVE
+  // -------------------------------------------------
+  server.send(200, "text/plain", "ERR:none");
 }
 
 void handleIdentifyCancel() {
-  identifyTarget = -1;
-  identPending = false;
-  pendingMac = "";
+
+  identifyTarget       = -1;
+  identPending         = false;
+  pendingMac           = "";
   pendingIdentifyIndex = -1;
-  discoveryMode = false;
+  discoveryMode        = false;
+
   Serial.println("Identify cancelled");
-  cs_firstDraw = true;
-  server.send(200,"text/plain","OK:cancelled");
+
+  exitCornerSetupToMain();
+  server.send(200, "text/plain", "OK:cancelled");
 }
 
 void handleIdentifyAcceptLocal() {
+
   if (millis() - lastEspNowTs <= RECENT_MAC_WINDOW_MS) {
+
     char macStr[32];
     sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
             lastEspNowMac[0], lastEspNowMac[1], lastEspNowMac[2],
             lastEspNowMac[3], lastEspNowMac[4], lastEspNowMac[5]);
+
     pendingMac = String(macStr);
     identPending = true;
-    pendingIdentifyIndex = identifyTarget >= 0 ? identifyTarget : -1;
+
+    // Preserve which corner was being identified
+    if (pendingIdentifyIndex < 0 && identifyTarget >= 0) {
+        pendingIdentifyIndex = identifyTarget;
+    }
+
     identifyTarget = -1;
     discoveryMode = false;
-    Serial.printf("Local accept set pending Mac: %s\n", pendingMac.c_str());
+
+    Serial.printf("Local accept set pending Mac: %s for corner %d\n",
+                  pendingMac.c_str(), pendingIdentifyIndex);
+
     M5.Display.fillScreen(BLACK);
     M5.Display.setTextSize(2);
     M5.Display.setCursor(6,40);
     M5.Display.setTextColor(GREEN);
     M5.Display.printf("Identified %s", pendingMac.c_str());
     delay(600);
-    cs_firstDraw = true;
-    drawCornerSelectScreen();
-    server.send(200,"text/plain","OK:accepted");
-  } else {
-    server.send(400,"text/plain","ERR:no-recent-mac");
+
+    exitCornerSetupToMain();
+
+    server.send(200, "text/plain", "OK:accepted");
+  }
+  else {
+    server.send(400, "text/plain", "ERR:no-recent-mac");
   }
 }
 
 void handleAssign() {
-  if (!server.hasArg("c") || !server.hasArg("m")) { server.send(400,"text/plain","ERR:missing"); return; }
+  // Setup page uses /assign?c=IDX&m=MAC
+  if (!server.hasArg("c") || !server.hasArg("m")) {
+    server.send(400, "text/plain", "missing parameters");
+    return;
+  }
+
   int idx = server.arg("c").toInt();
-  String macs = server.arg("m");
+  if (idx < 0 || idx > 3) {
+    server.send(400, "text/plain", "invalid index");
+    return;
+  }
+
+  String macStr = server.arg("m");
   int a,b,c,d,e,f;
-  if (sscanf(macs.c_str(), "%02X:%02X:%02X:%02X:%02X:%02X", &a,&b,&c,&d,&e,&f) == 6) {
-    // ensure uniqueness
-    uint8_t mac[6] = {(uint8_t)a,(uint8_t)b,(uint8_t)c,(uint8_t)d,(uint8_t)e,(uint8_t)f};
-    clearMacFromOtherCorners(mac);
-    cornerMacs[idx][0]=a; cornerMacs[idx][1]=b; cornerMacs[idx][2]=c; cornerMacs[idx][3]=d; cornerMacs[idx][4]=e; cornerMacs[idx][5]=f;
-    cornerAssigned[idx] = true;
-    prefs.begin("map", false);
-    prefs.putBytes(("mac"+String(idx)).c_str(), cornerMacs[idx], 6);
-    prefs.end();
-    if (identPending && pendingMac.equalsIgnoreCase(macs)) {
-      identPending = false;
-      pendingMac = "";
-      pendingIdentifyIndex = -1;
-    }
-    mapVersion++;
-    // beep to acknowledge assignment
-    beep();
-    Serial.printf("Assigned corner %d to MAC %s\n", idx, macs.c_str());
-    cs_firstDraw = true; // refresh corner select screen
-    assigned_firstDraw = true; // force assigned page refresh
+  if (sscanf(macStr.c_str(), "%x:%x:%x:%x:%x:%x",&a,&b,&c,&d,&e,&f)!=6) {
+    server.send(400,"text/plain","invalid mac");
+    return;
+  }
+
+  // Detect if assigning the hub's own MAC
+  uint8_t hubMac[6];
+  esp_read_mac(hubMac, ESP_MAC_WIFI_STA);
+
+  uint8_t incoming[6] = {
+    (uint8_t)a, (uint8_t)b, (uint8_t)c,
+    (uint8_t)d, (uint8_t)e, (uint8_t)f
+  };
+
+  if (memcmp(incoming, hubMac, 6) == 0) {
+    assignCornerMacFromLocal(idx);
     server.send(200,"text/plain","assigned");
-  } else server.send(400,"text/plain","ERR:badmac");
+    return;
+  }
+
+  assignCornerMacFromString(idx, macStr);
+  server.send(200, "text/plain", "assigned");
 }
 
-void handleWifiPage() { server.send(200, "text/html", makeWifiPage()); }
+void handleWifiPage() {
+  server.send(200, "text/html", makeWifiPage());
+}
 
 void handleSaveWifi() {
-  if (!server.hasArg("ssid") || !server.hasArg("pass")) { server.send(400,"text/plain","missing"); return; }
+  if (!server.hasArg("ssid") || !server.hasArg("pass")) {
+    server.send(400, "text/plain", "missing");
+    return;
+  }
+
   String ssid = server.arg("ssid");
   String pass = server.arg("pass");
+
   prefs.begin(PREF_NS_WIFI, false);
   prefs.putString(KEY_SSID, ssid);
   prefs.putString(KEY_PASS, pass);
   prefs.end();
-  server.send(200, "text/html", "<html><body><p>Saved. Attempting to connect...</p><p><a href='/'>Back</a></p></body></html>");
+
+  server.send(200, "text/html",
+              "<html><body><p>Saved. Attempting to connect...</p>"
+              "<p><a href='/'>Back</a></p></body></html>");
+
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid.c_str(), pass.c_str());
 }
@@ -1057,45 +1618,53 @@ void handleUnits() {
 }
 
 void handleSetUnits() {
-  if (!server.hasArg("u")) { server.send(400,"text/plain","ERR:missing"); return; }
+  if (!server.hasArg("u")) {
+    server.send(400, "text/plain", "ERR:missing");
+    return;
+  }
+
   String u = server.arg("u");
   if (u.equalsIgnoreCase("kg")) {
     unitMode = UNIT_KG;
     prefs.begin(PREF_NS_UI, false);
     prefs.putString(KEY_UNIT, "kg");
     prefs.end();
-    lastUiPage = -1;
+    lastUiPage        = -1;
     assigned_firstDraw = true;
-    cs_firstDraw = true;
-    server.send(200,"text/plain","OK:kg");
-    return;
+    cs_firstDraw       = true;
+    server.send(200, "text/plain", "OK:kg");
   } else if (u.equalsIgnoreCase("lb")) {
     unitMode = UNIT_LB;
     prefs.begin(PREF_NS_UI, false);
     prefs.putString(KEY_UNIT, "lb");
     prefs.end();
-    lastUiPage = -1;
+    lastUiPage        = -1;
     assigned_firstDraw = true;
-    cs_firstDraw = true;
-    server.send(200,"text/plain","OK:lb");
-    return;
+    cs_firstDraw       = true;
+    server.send(200, "text/plain", "OK:lb");
+  } else {
+    server.send(400,"text/plain","ERR:badunit");
   }
-  server.send(400,"text/plain","ERR:badunit");
 }
 
 void loadMap() {
   prefs.begin("map", true);
-  for (int i=0;i<4;i++) {
-    size_t len = prefs.getBytesLength(("mac"+String(i)).c_str());
-    if (len==6) {
-      prefs.getBytes(("mac"+String(i)).c_str(), cornerMacs[i], 6);
-      // mark assigned only if non-zero bytes read
+  for (int i = 0; i < 4; i++) {
+    String key = "mac" + String(i);
+    size_t len = prefs.getBytesLength(key.c_str());
+    if (len == 6) {
+      prefs.getBytes(key.c_str(), cornerMacs[i], 6);
       bool allZero = true;
-      for (int b=0;b<6;b++) if (cornerMacs[i][b] != 0x00) { allZero = false; break; }
+      for (int b = 0; b < 6; b++) {
+        if (cornerMacs[i][b] != 0x00) {
+          allZero = false;
+          break;
+        }
+      }
       cornerAssigned[i] = !allZero;
     } else {
-      for (int b=0;b<6;b++) cornerMacs[i][b]=0;
-      cornerAssigned[i]=false;
+      memset(cornerMacs[i], 0, 6);
+      cornerAssigned[i] = false;
     }
   }
   prefs.end();
@@ -1109,204 +1678,282 @@ void loadWifiCredentials(String &outSsid, String &outPass) {
   prefs.end();
 }
 
-void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
-  if (len < 1) return;
-  memcpy(lastEspNowMac, mac, 6);
-  lastEspNowTs = millis();
-  uint8_t t = data[0];
+void saveMap() {
+    prefs.begin(PREF_NS_MAP, false);
 
-  // if identify active, capture first valid sender (I or W)
-  if ((t == 'W' && len >= 1 + (int)sizeof(float)) || t == 'I') {
-    if (identifyTarget >= 0 && !identPending) {
-      char macStr[32];
-      sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
-              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-      pendingMac = String(macStr);
-      identPending = true;
-      pendingIdentifyIndex = identifyTarget;
-      identifyTarget = -1;
-      discoveryMode = false;
-      Serial.printf("onEspNowRecv captured identify packet: %s\n", macStr);
-      cs_firstDraw = true;
-      return;
-    }
-  }
-
-  if (t == 'W' && len >= 1 + (int)sizeof(float)) {
-    float w;
-    memcpy(&w, data + 1, sizeof(float));
-
-    // compute cal using MAC string and store calibrated kg
-    String macStr = macToString(mac);
-    float calibrated = applyCalibrationForMac(macStr, w);
+    static const char* cornerPrefixes[4] = {"fl", "fr", "rl", "rr"};
 
     for (int i = 0; i < 4; i++) {
+        // Save assigned flag
+        prefs.putBool(String(cornerPrefixes[i] + String("_assigned")).c_str(),
+                      cornerAssigned[i]);
+
+        // Save MAC as a string
+        prefs.putString(String(cornerPrefixes[i] + String("_mac")).c_str(),
+                        macToString(cornerMacs[i]));
+    }
+
+    prefs.end();
+}
+
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+
+    if (len <= 0) return;
+
+    uint8_t t = data[0];
+
+    // -------------------------------------------------
+    // (1) ROLE DETECTION PHASE
+    // -------------------------------------------------
+    if (roleDetectionActive) {
+        if (t == 'H') {
+            hubSeenDuringDetect = true;
+            Serial.println("Saw hub beacon during role detection");
+        }
+        return;
+    }
+
+    // -------------------------------------------------
+    // (2) NODE ROLE: Calibration Command Handler
+    // -------------------------------------------------
+    if (gRole == ROLE_NODE) {
+
+        switch (t) {
+            case 'Z':   // Zero
+                if (!isnan(nodeRawSmoothed)) {
+                    cal.captureZero(nodeRawSmoothed);
+                    Serial.println("[NODE] Zero captured");
+                }
+                break;
+
+            case 'S':   // Span
+                if (len >= 1 + sizeof(float)) {
+                    float knownKg;
+                    memcpy(&knownKg, data + 1, sizeof(float));
+                    if (!isnan(nodeRawSmoothed) &&
+                        cal.captureSpan(nodeRawSmoothed, knownKg)) {
+                        Serial.printf("[NODE] Span OK: %.2f kg\n", knownKg);
+                    }
+                }
+                break;
+
+            case 'R':   // Reset
+                cal.reset();
+                Serial.println("[NODE] Calibration reset");
+                break;
+        }
+
+        return;   // Nodes ignore all other packets
+    }
+
+    // -------------------------------------------------
+    // (3) HUB ROLE FROM HERE
+    // -------------------------------------------------
+    if (gRole != ROLE_HUB) return;
+
+    memcpy(lastEspNowMac, mac, 6);
+    lastEspNowTs = millis();
+
+    // Expect 'W' weight packet
+    if (t != 'W' || len < 1 + sizeof(float)) return;
+
+    float kg;
+    memcpy(&kg, data + 1, sizeof(float));
+    if (!isfinite(kg)) return;
+
+    float calibrated = kg;  // Node already applied calibration
+
+    // -------------------------------------------------
+    // (3A) IDENTIFY MODE — weight spike maps scale to corner
+    // -------------------------------------------------
+    if (identifyTarget >= 0 && calibrated > 3.0f) {
+
+        int idx = identifyTarget;
+
+        // Assign MAC to this corner
+        clearMacFromOtherCorners(mac);
+        memcpy(cornerMacs[idx], mac, 6);
+        cornerAssigned[idx] = true;
+
+        saveMap();
+        mapVersion++;
+
+        // -------------------------------------------------
+        // NEW: Inform Web GUI of the successful identification
+        // -------------------------------------------------
+        pendingMac = macToString(mac);
+        pendingIdentifyIndex = idx;
+        identPending = true;
+
+        // -------------------------------------------------
+        // Clear identify state for hub device
+        // -------------------------------------------------
+        identifyTarget       = -1;
+        discoveryMode        = false;
+        // (DO NOT clear pendingMac/pendingIdentifyIndex here—Web GUI needs them)
+
+        // Unified exit
+        exitCornerSetupToMain();
+        beep();
+        return;
+    }
+
+    // -------------------------------------------------
+    // (3B) NORMAL WEIGHT UPDATE
+    // -------------------------------------------------
+    int hubIdx = getAssignedCorner();
+
+    for (int i = 0; i < 4; i++) {
+        if (i == hubIdx) continue;  // hub corner cannot be overwritten
+
         if (cornerAssigned[i] && memcmp(cornerMacs[i], mac, 6) == 0) {
             cornerWeights[i] = calibrated;
+            lastSeen[i] = millis();
             break;
         }
     }
 
-    // Add mac to cal_nodes if not present (so it shows up on /cal)
+    // -------------------------------------------------
+    // (3C) Ensure node appears in /cal listing
+    // -------------------------------------------------
     String smac = macToSanitized(mac);
+
     prefs.begin("cal", true);
     String nodes = prefs.getString(calNodesKey().c_str(), "");
     prefs.end();
+
     if (nodes.indexOf(smac) < 0) {
-      prefs.begin("cal", false);
-      if (nodes.length() > 0) nodes += ",";
-      nodes += smac;
-      prefs.putString(calNodesKey().c_str(), nodes);
-      prefs.end();
+        prefs.begin("cal", false);
+        if (!nodes.isEmpty()) nodes += ",";
+        nodes += smac;
+        prefs.putString(calNodesKey().c_str(), nodes);
+        prefs.end();
     }
-  }
+
+    // Serial.printf("ESP-NOW from %s weight=%.3f\n",
+    //              macToString(mac).c_str(), calibrated);
 }
 
 // ---------------- display pages and drawing ----------------
 
-void drawPageAssigned() {
-    int mappedCorner = getAssignedCorner();
-    // value (kg) used for comparisons and logic
-    float valueKg = (mappedCorner >= 0)
-        ? cornerWeights[mappedCorner]
-        : (isnan(hubSmoothed) ? 0.0f : (hubSmoothed - tareOffset));
+// ---------- LCD DRAW HELPERS ----------
 
-    // full redraw when switching to this page or requested
-    if (uiPage != lastUiPage || assigned_firstDraw) {
+void lcdClearArea(int x, int y, int w, int h) {
+    M5.Display.fillRect(x, y, w, h, BLACK);
+}
+
+void lcdText(const char* text, int x, int y, uint32_t color, int size) {
+    M5.Display.setTextColor(color);
+    M5.Display.setTextSize(size);
+    M5.Display.setCursor(x, y);
+    M5.Display.print(text);
+}
+
+void lcdTextF(const char* fmt, int x, int y, uint32_t color, int size, ...) {
+    char buf[64];
+    va_list args;
+    va_start(args, size);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    M5.Display.setTextColor(color);
+    M5.Display.setTextSize(size);
+    M5.Display.setCursor(x, y);
+    M5.Display.print(buf);
+}
+
+// Centered text (makes pages nicer)
+void lcdTextCenter(const char* text, int y, uint32_t color, int size) {
+    M5.Display.setTextSize(size);
+    int16_t w = M5.Display.textWidth(text);
+    int x = (240 - w) / 2;
+    lcdText(text, x, y, color, size);
+}
+
+void drawPageAssigned() {
+
+    int mappedCorner = getAssignedCorner();
+    float valueKg = (mappedCorner >= 0)
+                    ? cornerWeights[mappedCorner]
+                    : hubCalibratedKg() - tareOffset;
+
+    // Full redraw requested?
+    bool fullRedraw = (uiPage != lastUiPage || assigned_firstDraw);
+    if (fullRedraw) {
         assigned_firstDraw = false;
-        M5.Display.fillScreen(BLACK);
-        M5.Display.setTextSize(3);
-        M5.Display.setCursor(6, 6);
-        M5.Display.setTextColor(WHITE);
-        if (mappedCorner >= 0) {
-            M5.Display.printf("%s:", cornerNames[mappedCorner]);
-        } else {
-            M5.Display.print("Local:");
-        }
-        // prepare number area (big)
-        M5.Display.setTextSize(5);
-        M5.Display.setCursor(50, 65);
-        float displayed = toDisplayWeight(valueKg);
-        M5.Display.printf("%.1f", displayed);
-        M5.Display.print(" ");
-        M5.Display.print(unitLabel());
-        prevAssigned = valueKg;
         lastUiPage = uiPage;
+
+        M5.Display.fillScreen(BLACK);
+
+        // Title
+        if (mappedCorner >= 0)
+            lcdTextF("%s:", 6, 6, WHITE, 3, cornerNames[mappedCorner]);
+        else
+            lcdText("Local:", 6, 6, WHITE, 3);
+
+        // Weight display
+        lcdClearArea(12, 50, 220, 60);
+
+        if (mappedCorner >= 0 && !isConnected(mappedCorner)) {
+            lcdText("NC", 12, 50, RED, 5);
+        } else {
+            float disp = toDisplayWeight(valueKg -
+                           (mappedCorner >= 0 ? globalTare[mappedCorner] : 0));
+            lcdTextF("%.1f %s", 12, 50, WHITE, 5, disp, unitLabel());
+        }
+
+        prevAssigned = valueKg;
         return;
     }
 
-    // partial redraw: only update numeric if changed beyond EPS (compare kg)
+    // Partial update
     if (fabs(valueKg - prevAssigned) > WEIGHT_EPS) {
-        // clear numeric area (approx position)
-        M5.Display.fillRect(12, 50, 220, 60, BLACK);
-        M5.Display.setTextSize(5);
-        M5.Display.setCursor(12, 50);
-        float displayed = toDisplayWeight(valueKg);
-        M5.Display.printf("%.1f", displayed);
-        M5.Display.print(" ");
-        M5.Display.print(unitLabel());
+        lcdClearArea(12, 50, 220, 60);
+
+        if (mappedCorner >= 0 && !isConnected(mappedCorner)) {
+            lcdText("NC", 12, 50, RED, 5);
+        } else {
+            float disp = toDisplayWeight(valueKg -
+                           (mappedCorner >= 0 ? globalTare[mappedCorner] : 0));
+            lcdTextF("%.1f %s", 12, 50, WHITE, 5, disp, unitLabel());
+        }
+
         prevAssigned = valueKg;
     }
 }
 
-void drawPageCorners() {
-
-    // Layout grid: two columns FL/FR on top row, RL/RR on bottom row
-    const int colLabelX[2] = { 6,  130 };   // left and right label X
-    const int colValueX[2] = { 36, 160 };  // left and right number X
-    const int rowY[2] = { 44, 92 };       // Row Y for lines
-
-    if (uiPage != lastUiPage) {
-        M5.Display.fillScreen(BLACK);
-
-        M5.Display.setTextSize(3);
-        M5.Display.setCursor(6, 6);
-        M5.Display.print("Corners:");
-
-        M5.Display.setTextSize(2);
-
-        // Row 0 labels: FL, FR
-        M5.Display.setCursor(colLabelX[0], rowY[0]);
-        M5.Display.print("FL:");
-        M5.Display.setCursor(colLabelX[1], rowY[0]);
-        M5.Display.print("FR:");
-
-        // Row 1 labels: RL, RR
-        M5.Display.setCursor(colLabelX[0], rowY[1]);
-        M5.Display.print("RL:");
-        M5.Display.setCursor(colLabelX[1], rowY[1]);
-        M5.Display.print("RR:");
-
-        // force redraw of values
-        for (int i = 0; i < 4; i++) prevCornerWeights[i] = -9999.f;
-
-        lastUiPage = uiPage;
-    }
-
-    // Value updates (FL & FR on row 0, RL & RR on row 1)
-    for (int i = 0; i < 4; i++) {
-
-        if (fabs(cornerWeights[i] - prevCornerWeights[i]) > WEIGHT_EPS) {
-
-            int col = (i % 2);     // 0=left, 1=right
-            int row = (i / 2);     // 0=top, 1=bottom
-
-            // erase old value area
-            M5.Display.fillRect(colValueX[col], rowY[row]-6, 90, 26, BLACK);
-
-            // print new value in selected unit (value then optional unit omitted here for compact UI)
-            M5.Display.setTextSize(2);
-            M5.Display.setCursor(colValueX[col], rowY[row]);
-            float displayed = toDisplayWeight(cornerWeights[i]);
-            M5.Display.printf("%6.1f", displayed);
-
-            prevCornerWeights[i] = cornerWeights[i];
-        }
-    }
-}
 
 void drawPagePercentages() {
-    float totalKg = cornerWeights[0] + cornerWeights[1] + cornerWeights[2] + cornerWeights[3];
-    float front = (totalKg > 0.001f) ? ((cornerWeights[0] + cornerWeights[1]) / totalKg * 100.0f) : 0.0f;
-    float rear  = (totalKg > 0.001f) ? ((cornerWeights[2] + cornerWeights[3]) / totalKg * 100.0f) : 0.0f;
-    float cross = (totalKg > 0.001f) ? ((cornerWeights[0] + cornerWeights[3]) / totalKg * 100.0f) : 0.0f;
 
-    if (uiPage != lastUiPage) {
-        M5.Display.fillScreen(BLACK);
-        M5.Display.setTextSize(3);
-        M5.Display.setCursor(6,6);
-        M5.Display.print("Distribution:");
-        M5.Display.setTextSize(2);
-        M5.Display.setCursor(6, 40);  M5.Display.print("Front:");
-        M5.Display.setCursor(6, 72);  M5.Display.print("Rear:");
-        M5.Display.setCursor(6, 104); M5.Display.print("Cross:");
-        // reset prevs
-        prevFrontPct = prevRearPct = prevCrossPct = -9999.f;
-        lastUiPage = uiPage;
-    }
+    M5.Display.fillScreen(BLACK);
 
-    const int x = 130;
-    if (fabs(front - prevFrontPct) > 0.05f) {
-        M5.Display.fillRect(x, 40-4, 80, 26, BLACK);
-        M5.Display.setTextSize(2);
-        M5.Display.setCursor(x, 40);
-        M5.Display.printf("%.1f%%", front);
-        prevFrontPct = front;
-    }
-    if (fabs(rear - prevRearPct) > 0.05f) {
-        M5.Display.fillRect(x, 72-4, 80, 26, BLACK);
-        M5.Display.setTextSize(2);
-        M5.Display.setCursor(x, 72);
-        M5.Display.printf("%.1f%%", rear);
-        prevRearPct = rear;
-    }
-    if (fabs(cross - prevCrossPct) > 0.05f) {
-        M5.Display.fillRect(x, 104-4, 80, 26, BLACK);
-        M5.Display.setTextSize(2);
-        M5.Display.setCursor(x, 104);
-        M5.Display.printf("%.1f%%", cross);
-        prevCrossPct = cross;
-    }
+    lcdText("Percentages", 10, 6, WHITE, 3);
+
+    float fl = isConnected(0) ? cornerWeights[0] - globalTare[0] : 0;
+    float fr = isConnected(1) ? cornerWeights[1] - globalTare[1] : 0;
+    float rl = isConnected(2) ? cornerWeights[2] - globalTare[2] : 0;
+    float rr = isConnected(3) ? cornerWeights[3] - globalTare[3] : 0;
+
+    float total = fl + fr + rl + rr;
+
+    int connected =
+        (isConnected(0) ? 1 : 0) +
+        (isConnected(1) ? 1 : 0) +
+        (isConnected(2) ? 1 : 0) +
+        (isConnected(3) ? 1 : 0);
+
+    float front = 0, rear = 0, cross = 0;
+
+    if (total > 5.0f) {
+    front = (fl + fr) / total * 100.0f;
+    rear  = (rl + rr) / total * 100.0f;
+    cross = (fl + rr) / total * 100.0f;
+}
+
+    int y = 50;
+    lcdTextF("Front: %.1f%%", 10, y, WHITE, 2, front);
+    lcdTextF("Rear : %.1f%%", 10, y + 40, WHITE, 2, rear);
+    lcdTextF("Cross: %.1f%%", 10, y + 80, WHITE, 2, cross);
 }
 
 void drawMainLCD() {
@@ -1318,515 +1965,844 @@ void drawMainLCD() {
     }
 }
 
+void diagUpdate(const char* fmt, int y, float a, const char* b) {
+    lcdClearArea(100, y - 2, 200, 24);
+    lcdTextF(fmt, 100, y, WHITE, 2, a, b);
+}
+
+void diagUpdate2(const char* fmt, int y, int a, int b) {
+    lcdClearArea(100, y - 2, 200, 24);
+    lcdTextF(fmt, 100, y, WHITE, 2, a, b);
+}
+
+void diagUpdateStr(const char* fmt, int y, const char* s) {
+    lcdClearArea(100, y - 2, 200, 24);
+    lcdTextF(fmt, 100, y, WHITE, 2, s);
+}
+
+void diagUpdateFV(const char* fmt, int y, float v, int pct) {
+    lcdClearArea(100, y - 2, 200, 24);
+    lcdTextF(fmt, 100, y, WHITE, 2, v, pct);
+}
+
 void drawDiagLCD() {
-    static float prevLocal = -9999;
-    static int prevRSSI = 9999;
-    static String prevIP = "";
-    static float prevBattV = -9999;
-    static int prevBattPct = -9999;
 
-    float localKg = isnan(hubSmoothed) ? 0.0f : hubSmoothed;
-    float dispWeight = toDisplayWeight(localKg);
+    static float prevLocalKg = -9999;
+    static int   prevRSSI    = 9999;
+    static String prevIP     = "";
+    static float prevBattV   = -9999;
+    static int   prevBattPct = -9999;
 
-    IPAddress ip = (WiFi.status() == WL_CONNECTED)
-        ? WiFi.localIP()
-        : WiFi.softAPIP();
+    const int X_LABEL = 6;
+    const int X_VALUE = 90;
+    const int Y_BASE  = 10;
+    const int Y_STEP  = 26;
+
+    float localKg = hubCalibratedKg();
+    float disp    = toDisplayWeight(localKg);
+
+    int rssi = WiFi.RSSI();
+
+    IPAddress ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP() : WiFi.softAPIP();
     String ipStr = ip.toString();
 
-    float v = M5.Power.getBatteryVoltage() / 1000.0f;
+    float v   = M5.Power.getBatteryVoltage() / 1000.0f;
     int pct = constrain(map((int)(v * 1000), 3300, 4200, 0, 100), 0, 100);
 
-    const int xLabel = 6;
-    const int xValue = 70;
-    const int line1 = 10;
-    const int lineSpace = 26;
-    const int valueHeight = 25;
-    const int valueWidth  = 200;
-
+    // First draw
     if (hubMode != MODE_DIAG || diag_firstDraw) {
         diag_firstDraw = false;
 
         M5.Display.fillScreen(BLACK);
 
         M5.Display.setTextSize(3);
-        M5.Display.setCursor(xLabel, line1);
+        M5.Display.setCursor(X_LABEL, Y_BASE);
         M5.Display.setTextColor(WHITE);
         M5.Display.print("Diag");
 
         M5.Display.setTextSize(2);
 
-        M5.Display.setCursor(xLabel, line1 + lineSpace);
-        M5.Display.setTextColor(WHITE);
+        M5.Display.setCursor(X_LABEL, Y_BASE + Y_STEP);
         M5.Display.print("Local:");
 
-        M5.Display.setCursor(xLabel, line1 + lineSpace * 2);
+        M5.Display.setCursor(X_LABEL, Y_BASE + Y_STEP*2);
         M5.Display.print("Ch/RSSI:");
 
-        M5.Display.setCursor(xLabel, line1 + lineSpace * 3);
+        M5.Display.setCursor(X_LABEL, Y_BASE + Y_STEP*3);
         M5.Display.print("IP:");
 
-        M5.Display.setCursor(xLabel, line1 + lineSpace * 4);
+        M5.Display.setCursor(X_LABEL, Y_BASE + Y_STEP*4);
         M5.Display.print("Batt:");
 
-        prevLocal = prevRSSI = prevBattPct = -9999;
+        prevLocalKg = prevBattPct = prevRSSI = -9999;
         prevIP = "";
     }
 
-    if (fabs(localKg - prevLocal) > 0.02f) {
-        M5.Display.fillRect(xValue, line1 + lineSpace - 2, valueWidth, valueHeight, BLACK);
-        M5.Display.setCursor(xValue, line1 + lineSpace);
-        M5.Display.setTextColor(WHITE);
-        M5.Display.printf("%.2f", dispWeight);
-        M5.Display.print(" ");
-        M5.Display.print(unitLabel());
-        prevLocal = localKg;
+    // --- LOCAL WEIGHT ---
+    if (fabs(localKg - prevLocalKg) > 0.02f) {
+        M5.Display.fillRect(X_VALUE, Y_BASE + Y_STEP - 3, 200, 24, BLACK);
+        lcdTextF("%.2f %s", X_VALUE, Y_BASE + Y_STEP, WHITE, 2, disp, unitLabel());
+        prevLocalKg = localKg;
     }
 
-    if (WiFi.RSSI() != prevRSSI) {
-        M5.Display.fillRect(xValue, line1 + lineSpace * 2 - 2, valueWidth, valueHeight, BLACK);
-        M5.Display.setCursor(xValue, line1 + lineSpace * 2);
-        M5.Display.setTextColor(WHITE);
-        M5.Display.printf("%d  %d", DEFAULT_CHANNEL, WiFi.RSSI());
-        prevRSSI = WiFi.RSSI();
+    // --- WIFI RSSI ---
+    if (rssi != prevRSSI) {
+        M5.Display.fillRect(X_VALUE, Y_BASE + Y_STEP*2 - 3, 200, 24, BLACK);
+        lcdTextF("%d / %d", X_VALUE, Y_BASE + Y_STEP*2, WHITE, 2, DEFAULT_CHANNEL, rssi);
+        prevRSSI = rssi;
     }
 
+    // --- IP ADDRESS ---
     if (ipStr != prevIP) {
-        M5.Display.fillRect(xValue, line1 + lineSpace * 3 - 2, valueWidth + 40, valueHeight, BLACK);
-        M5.Display.setCursor(xValue, line1 + lineSpace * 3);
-        M5.Display.setTextColor(WHITE);
-        M5.Display.print(ipStr);
+        M5.Display.fillRect(X_VALUE, Y_BASE + Y_STEP*3 - 3, 220, 24, BLACK);
+        lcdTextF("%s", X_VALUE, Y_BASE + Y_STEP*3, WHITE, 2, ipStr.c_str());
         prevIP = ipStr;
     }
 
+    // --- BATTERY ---
     if (fabs(v - prevBattV) > 0.01f || pct != prevBattPct) {
-        M5.Display.fillRect(xValue, line1 + lineSpace * 4 - 2, valueWidth + 40, valueHeight, BLACK);
-        M5.Display.setCursor(xValue, line1 + lineSpace * 4);
-        M5.Display.setTextColor(WHITE);
-        M5.Display.printf("%.2fV (%d%%)", v, pct);
+        M5.Display.fillRect(X_VALUE, Y_BASE + Y_STEP*4 - 3, 220, 24, BLACK);
+        lcdTextF("%.2fV (%d%%)", X_VALUE, Y_BASE + Y_STEP*4, WHITE, 2, v, pct);
         prevBattV = v;
         prevBattPct = pct;
+    }
+
+    
+}
+
+void handleCalPage() {
+    server.send(200, "text/html", makeCalPage());
+}
+
+
+// ---------------- setup / loop ----------------
+
+void setup() {
+    Serial.begin(115200);
+    Serial.println("SETUP: start");
+
+    m5::M5Unified::config_t cfg{};
+    Serial.println("SETUP: before M5.begin");
+    M5.begin(cfg);
+    Serial.println("SETUP: after M5.begin");
+
+    // --- REQUIRED STABILIZATION DELAY FOR M5STICKC PLUS ---
+    delay(120);
+
+    // --- FORCE INITIAL LCD WAKEUP / SYNC ---
+    M5.Display.setRotation(1);
+    M5.Display.setBrightness(128);
+    M5.Display.fillScreen(BLACK);
+    M5.Display.setCursor(6, 6);
+    M5.Display.println("RaceScales");
+
+    // NOW DO I2C + WEIGHT UNIT SETUP
+    int sda = M5.getPin(m5::pin_name_t::port_a_sda);
+    int scl = M5.getPin(m5::pin_name_t::port_a_scl);
+    Wire.begin(sda, scl, 100000);
+
+    if (!Units.add(weightUnit, Wire) || !Units.begin()) {
+        Serial.println("WeightUnit init FAILED!");
+    } 
+    else 
+    {
+        // ------------------------------
+        //  *** BEGIN WEIGHT-UNIT BLOCK ***
+        // ------------------------------
+        Serial.println("WeightUnit init OK");
+        Serial.println("SETUP: after M5.begin");
+
+        weightUnit.resetOffset();
+        Serial.println("HX711 I2C weight unit initialized");
+
+        cal.load();
+
+        // LCD again
+        M5.Power.setUsbOutput(true);
+        M5.Display.setBrightness(128);
+        M5.Display.setRotation(1);
+        M5.Display.fillScreen(BLACK);
+        M5.Display.setTextColor(WHITE);
+        M5.Display.setTextSize(2);
+        M5.Display.setCursor(6, 6);
+        M5.Display.println("RaceScales");
+
+        // Buzzer
+        ledcSetup(0, 2000, 8);
+        ledcAttachPin(BUZZER_PIN, 0);
+
+        // Load map + UI units
+        loadMap();
+
+        prefs.begin(PREF_NS_UI, true);
+        String u = prefs.getString(KEY_UNIT, "kg");
+        prefs.end();
+        unitMode = u.equalsIgnoreCase("lb") ? UNIT_LB : UNIT_KG;
+
+        loadHubCalibration();
+
+        // ---------- BASIC WIFI + ESP-NOW FOR ROLE DETECTION ----------
+        WiFi.mode(WIFI_STA);
+        WiFi.disconnect();
+        esp_wifi_set_channel(DEFAULT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+        esp_read_mac(baseMac, ESP_MAC_WIFI_STA);
+        Serial.printf("Hub MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                      baseMac[0], baseMac[1], baseMac[2],
+                      baseMac[3], baseMac[4], baseMac[5]);
+
+        if (esp_now_init() == ESP_OK) {
+            esp_now_register_recv_cb(onEspNowRecv);
+            Serial.println("esp_now_init OK (role detect)");
+        } else {
+            Serial.println("esp_now_init FAILED");
+        }
+
+        // Detect hub for 1.5 sec
+        unsigned long detectStart = millis();
+        while (millis() - detectStart < 1500) {
+            M5.update();
+            delay(10);
+        }
+
+        if (hubSeenDuringDetect) {
+            gRole = ROLE_NODE;
+            Serial.println("Role decided: NODE (hub seen)");
+        } else {
+            gRole = ROLE_HUB;
+            Serial.println("Role decided: HUB (no hub seen)");
+        }
+
+        roleDetectionActive = false;
+
+        // ---------- ROLE-SPECIFIC SETUP ----------
+        if (gRole == ROLE_HUB) {
+
+            M5.Display.fillScreen(BLACK);
+            M5.Display.setCursor(6, 6);
+            M5.Display.println("RaceScales Hub");
+
+            // Hub AP+STA
+            String ssid, pass;
+            loadWifiCredentials(ssid, pass);
+
+            WiFi.mode(WIFI_AP_STA);
+            WiFi.softAP("RaceScalesHub_AP", "racer123");
+            esp_wifi_set_channel(DEFAULT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+            if (ssid.length() > 0) {
+                WiFi.begin(ssid.c_str(), pass.c_str());
+                unsigned long start = millis();
+                while (millis() - start < 5000) {
+                    if (WiFi.status() == WL_CONNECTED) break;
+                    delay(200);
+                }
+                if (WiFi.status() == WL_CONNECTED) {
+                    M5.Display.setCursor(6, 30);
+                    M5.Display.printf("STA:%s", ssid.c_str());
+                }
+            }
+
+            // Web endpoints
+            server.on("/", handleRoot);
+            server.on("/mode", handleMode);
+            server.on("/data", handleData);
+            server.on("/setup", [](void){ server.send(200,"text/html",makeSetupPage()); });
+            server.on("/start", handleStart);
+            server.on("/stop", handleStop);
+            server.on("/map", handleMap);
+            server.on("/map_version", handleMapVersion);
+            server.on("/assign", handleAssign);
+            server.on("/identify_start", handleIdentifyStart);
+            server.on("/identify_status", handleIdentifyStatus);
+            server.on("/identify_cancel", handleIdentifyCancel);
+            server.on("/identify_accept_local", handleIdentifyAcceptLocal);
+            server.on("/identify_accept", handleIdentifyAcceptLocal);
+            server.on("/wifi", handleWifiPage);
+            server.on("/savewifi", HTTP_POST, handleSaveWifi);
+            server.on("/units", handleUnits);
+            server.on("/set_units", handleSetUnits);
+            server.on("/tare_global", handleTareGlobal);
+            // Web → enter/exit corner setup
+            server.on("/mode", handleMode);
+
+            /// ---------------------
+            // CALIBRATION ROUTES
+            // ---------------------
+            server.on("/cal",       HTTP_GET, handleCalPage);
+            server.on("/cal_get",   HTTP_GET, handleCalGet);
+            server.on("/cal_zero",  HTTP_GET, handleCalZero);
+            server.on("/cal_span",  HTTP_GET, handleCalSpan);
+            server.on("/cal_reset", HTTP_GET, handleCalReset);
+
+
+
+            server.begin();
+
+            lastUiPage = -1;
+            uiPage = 0;
+            assigned_firstDraw = true;
+            cs_firstDraw = true;
+            diag_firstDraw = true;
+            drawMainLCD();
+        }
+        else
+        {
+            // -------------------------
+            // NODE ROLE
+            // -------------------------
+            M5.Display.fillScreen(BLACK);
+            M5.Display.setCursor(6, 6);
+            M5.Display.println("RaceScales Node");
+        }
+
+        // -------------------------------
+        //  *** END WEIGHT-UNIT BLOCK ***
+        // -------------------------------
+    }  
+}
+
+void drawPageCorners() {
+    M5.Display.fillScreen(BLACK);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(WHITE);
+
+    const char* names[4] = {"FL", "FR", "RL", "RR"};
+    int y = 12;
+
+    for (int i = 0; i < 4; i++) {
+
+        M5.Display.setCursor(10, y);
+        M5.Display.printf("%s: ", names[i]);
+
+        if (!isConnected(i)) {
+            M5.Display.setTextColor(RED);
+            M5.Display.print("NC");
+            M5.Display.setTextColor(WHITE);
+        } 
+        else {
+            float kg   = cornerWeights[i] - globalTare[i];
+            float disp = toDisplayWeight(kg);
+
+            M5.Display.setTextColor(GREEN);
+            M5.Display.printf("%.1f %s", disp, unitLabel());
+            M5.Display.setTextColor(WHITE);
+        }
+
+        y += 30;
     }
 }
 
 void drawCornerSelectScreen() {
-    static int prevSelection = -1;
-    static bool prevAssigned[4] = {false, false, false, false};
-    static bool prevPending[4] = {false, false, false, false};
 
-    const int x = 10;
-    const int baseY = 40;       // top of list (below heading)
-    const int rowH = 20;        // height per line (font size 2)
-    const int fullWidth = 240;
+    static int  prevSelection   = -1;
+    static bool prevAssigned[4] = {false,false,false,false};
+    static bool prevPending[4]  = {false,false,false,false};
 
+    const int X      = 10;
+    const int Y_BASE = 40;
+    const int ROW_H  = 20;
+
+    auto renderRow = [&](int i) {
+        // Clear row background
+        M5.Display.fillRect(0, Y_BASE + i*ROW_H - 1, 240, ROW_H + 2, BLACK);
+
+        // Highlight selected
+        M5.Display.setCursor(X, Y_BASE + i*ROW_H);
+        M5.Display.setTextColor(i == cornerSelection ? YELLOW : WHITE);
+
+        bool isPending = (identPending && pendingIdentifyIndex == i);
+
+        if (isPending) {
+            M5.Display.printf("%s (* pending)", cornerNames[i]);
+        }
+        else if (cornerAssigned[i]) {
+            M5.Display.printf("%s (Assigned)", cornerNames[i]);
+        }
+        else {
+            M5.Display.printf("%s ( )", cornerNames[i]);
+        }
+
+        // Save state
+        prevAssigned[i] = cornerAssigned[i];
+        prevPending[i]  = isPending;
+    };
+
+    // FULL redraw
     if (hubMode != MODE_CORNER_SELECT || cs_firstDraw) {
-        cs_firstDraw = false; // consume the full-draw request
-        for (int i = 0; i < 4; ++i) { prevAssigned[i] = !cornerAssigned[i]; prevPending[i] = ! (identPending && pendingIdentifyIndex == i); }
+        cs_firstDraw = false;
         prevSelection = -1;
 
         M5.Display.fillScreen(BLACK);
-
         M5.Display.setTextSize(2);
-        M5.Display.setCursor(10, 10);
+
+        M5.Display.setCursor(10,10);
         M5.Display.setTextColor(WHITE);
         M5.Display.print("Select Corner:");
 
-        M5.Display.setCursor(10, 120);
+        M5.Display.setCursor(10,120);
         M5.Display.print("Select A, Confirm B");
 
         for (int i = 0; i < 4; i++) {
-            M5.Display.setCursor(x, baseY + i * rowH);
-            M5.Display.setTextColor(i == cornerSelection ? YELLOW : WHITE);
-
-            if (identPending && pendingIdentifyIndex == i)
-                M5.Display.printf("%s (* pending)", cornerNames[i]);
-            else if (cornerAssigned[i])
-                M5.Display.printf("%s (Assigned)", cornerNames[i]);
-            else
-                M5.Display.printf("%s ( )", cornerNames[i]);
-
-            prevAssigned[i] = cornerAssigned[i];
-            prevPending[i] = (identPending && pendingIdentifyIndex == i);
+            renderRow(i);
         }
 
         prevSelection = cornerSelection;
         return;
     }
 
+    // PARTIAL redraw of changed rows
     for (int i = 0; i < 4; i++) {
-        bool thisPending = (identPending && pendingIdentifyIndex == i);
-        bool rowChanged = (
-            i == cornerSelection ||
-            i == prevSelection ||
-            cornerAssigned[i] != prevAssigned[i] ||
-            thisPending != prevPending[i]
-        );
+
+        bool isPending = (identPending && pendingIdentifyIndex == i);
+
+        bool rowChanged =
+            (i == cornerSelection) ||
+            (i == prevSelection)   ||
+            (prevAssigned[i] != cornerAssigned[i]) ||
+            (prevPending[i]  != isPending);
 
         if (rowChanged) {
-            M5.Display.fillRect(0, baseY + i * rowH - 1, fullWidth, rowH + 2, BLACK);
-
-            M5.Display.setCursor(x, baseY + i * rowH);
-            M5.Display.setTextColor(i == cornerSelection ? YELLOW : WHITE);
-
-            if (thisPending)
-                M5.Display.printf("%s (* pending)", cornerNames[i]);
-            else if (cornerAssigned[i])
-                M5.Display.printf("%s (Assigned)", cornerNames[i]);
-            else
-                M5.Display.printf("%s ( )", cornerNames[i]);
-
-            prevAssigned[i] = cornerAssigned[i];
-            prevPending[i] = thisPending;
+            renderRow(i);
         }
     }
 
     prevSelection = cornerSelection;
 }
 
-// ---------------- setup / loop ----------------
-
-void setup() {
-  Serial.begin(115200);
-
-  m5::M5Unified::config_t cfg{}; // zero-initialize config struct
-  M5.begin(cfg);
-
-  Wire.begin();
-  scale.begin();
-
-  M5.Display.setBrightness(128);
-  M5.Display.setRotation(1);
-  M5.Display.fillScreen(BLACK);
-  M5.Display.setTextColor(WHITE);
-  M5.Display.setTextSize(2);
-  M5.Display.setCursor(6,6);
-  M5.Display.println("RaceScales Hub");
-
-  ledcSetup(0, 2000, 8);
-  ledcAttachPin(BUZZER_PIN, 0);
-
-  loadMap();
-
-  // load UI units
-  prefs.begin(PREF_NS_UI, true);
-  String u = prefs.getString(KEY_UNIT, "kg");
-  prefs.end();
-  if (u.equalsIgnoreCase("lb")) unitMode = UNIT_LB;
-  else unitMode = UNIT_KG;
-
-  // ensure calibration list loaded (no-op)
-  // loadCalibration entries are read by helpers on demand
-
-  String ssid, pass;
-  loadWifiCredentials(ssid, pass);
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("RaceScalesHub_AP", "racer123");
-  esp_wifi_set_channel(DEFAULT_CHANNEL, WIFI_SECOND_CHAN_NONE);
-
-  if (ssid.length() > 0) {
-    WiFi.begin(ssid.c_str(), pass.c_str());
-    unsigned long start = millis();
-    while (millis() - start < 5000) {
-      if (WiFi.status() == WL_CONNECTED) break;
-      delay(200);
+  // --------- Hub beacon (for role detection by nodes) ---------
+void sendHubBeacon() {
+    if (!roleDetectionActive) {
+        uint8_t b = 'H';
+        esp_now_send(nullptr, &b, 1);
     }
-    if (WiFi.status() == WL_CONNECTED) {
-      M5.Display.setCursor(6,30);
-      M5.Display.printf("STA:%s", ssid.c_str());
+}
+
+void nodeLoop() {
+    M5.update();
+    Units.update();   // REQUIRED for HX711 I2C
+
+    static unsigned long lastSend = 0;
+    static float lastSent = NAN;
+
+    const unsigned long SEND_MS  = 300;   // min interval
+    const float         SEND_EPS = 0.05f; // send if >50 g change
+
+    // -----------------------
+    // 1) Read raw HX711 → kg
+    // -----------------------
+    float v = NAN;
+    if (weightUnit.updated()) {
+        v = weightUnit.weight() / 1000.0f;   // grams → kg (raw)
     }
-  }
 
-  if (esp_now_init() == ESP_OK) {
-    esp_now_register_recv_cb(onEspNowRecv);
-    Serial.println("esp_now_init OK");
-  } else {
-    Serial.println("esp_now_init FAILED");
-  }
+    // -----------------------
+    // 2) Smooth reading
+    // -----------------------
+    if (!isnan(v)) {
+        if (isnan(nodeRawSmoothed))
+            nodeRawSmoothed = v;
+        else
+            nodeRawSmoothed = ALPHA * v + (1 - ALPHA) * nodeRawSmoothed;
+    }
 
-  // Web endpoints
-  server.on("/", handleRoot);
-  server.on("/mode", handleMode);
-  server.on("/data", handleData);
-  server.on("/setup", [](void){ server.send(200,"text/html",makeSetupPage()); });
-  server.on("/start", handleStart);
-  server.on("/stop", handleStop);
-  server.on("/map", handleMap);
-  server.on("/map_version", handleMapVersion);
-  server.on("/assign", handleAssign);
-  server.on("/identify_start", handleIdentifyStart);
-  server.on("/identify_status", handleIdentifyStatus);
-  server.on("/identify_cancel", handleIdentifyCancel);
-  server.on("/identify_accept_local", handleIdentifyAcceptLocal);
-  server.on("/wifi", handleWifiPage);
-  server.on("/savewifi", HTTP_POST, handleSaveWifi);
-  server.on("/units", handleUnits);
-  server.on("/set_units", handleSetUnits);
+    // -----------------------
+    // 3) Send on button B
+    // -----------------------
+    if (M5.BtnB.wasReleased()) {
 
-  // Calibration endpoints & page
-  server.on("/cal", [](void){ server.send(200, "text/html", makeCalPage()); });
-  server.on("/cal_get", handleCalGet);
-  server.on("/cal_zero", handleCalZero);
-  server.on("/cal_span", handleCalSpan);
-  server.on("/cal_reset", handleCalReset);
+        if (!isnan(nodeRawSmoothed)) {
+            float calKg = cal.apply(nodeRawSmoothed);
+            nodeSendWeight(calKg);
 
-  server.begin();
+            lastSend = millis();
+            lastSent = calKg;
+        }
 
-  lastUiPage = -1;
-  uiPage = 0;
-  assigned_firstDraw = true;
-  cs_firstDraw = true;
-  diag_firstDraw = true;
-  drawMainLCD();
+        ledcWriteTone(0, 2000);
+        delay(80);
+        ledcWriteTone(0, 0);
+    }
+
+    // -----------------------
+    // 4) Send periodically if changed
+    // -----------------------
+    if (millis() - lastSend >= SEND_MS) {
+
+        if (!isnan(nodeRawSmoothed)) {
+            float calKg = cal.apply(nodeRawSmoothed);
+
+            if (isnan(lastSent) || fabs(calKg - lastSent) > SEND_EPS) {
+                nodeSendWeight(calKg);
+
+                lastSend = millis();
+                lastSent = calKg;
+            }
+        }
+    }
+
+    // Optional: LCD display here
 }
 
 void loop() {
-  M5.update();
-  server.handleClient();
-  unsigned long now = millis();
 
-  // ---------------- BUTTON A (short = cycle selection, long = enter/exit corner-select) ----------------
-  static unsigned long aPress = 0;
-  static bool aLongDone = false;
-
-  if (M5.BtnA.wasPressed()) {
-      aPress = millis();
-      aLongDone = false;
-  }
-
-  if (M5.BtnA.isPressed() && !aLongDone) {
-      if (millis() - aPress > 1200) {   // long press threshold
-          aLongDone = true;
-
-          if (hubMode == MODE_CORNER_SELECT) {
-              // LONG PRESS A while in Corner Select → EXIT back to main
-              hubMode = MODE_MAIN;
-
-              assigned_firstDraw = true;
-              lastUiPage = -1;
-
-              cs_firstDraw = true;
-              M5.Display.fillScreen(BLACK);
-              drawMainLCD();
-          }
-          else if (hubMode == MODE_MAIN) {
-              // LONG PRESS A from main → ENTER Corner Select
-              hubMode = MODE_CORNER_SELECT;
-              cs_firstDraw = true;
-              M5.Display.fillScreen(BLACK);
-              drawCornerSelectScreen();
-          }
-
-          return;   // stop processing A after long press
-      }
-  }
-
-  if (M5.BtnA.wasReleased()) {
-      if (!aLongDone) {
-          // SHORT PRESS A
-          if (hubMode == MODE_CORNER_SELECT) {
-              // cycle corner highlight
-              cornerSelection = (cornerSelection + 1) % 4;
-              cs_firstDraw = true;
-              drawCornerSelectScreen();
-          } else if (hubMode == MODE_MAIN) {
-              // in main mode: cycle UI pages
-              uiPage = (uiPage + 1) % 3;
-              lastUiPage = -1;
-              M5.Display.fillScreen(BLACK);
-              drawMainLCD();
-          }
-      }
-      aLongDone = false;
-  }
-
-  // ---------------- BUTTON B (short = confirm, long = diag toggle) ----------------
-  static unsigned long bPress = 0;
-  static bool bLongDone = false;
-
-  if (M5.BtnB.wasPressed()) {
-      bPress = millis();
-      bLongDone = false;
-  }
-
-  if (M5.BtnB.isPressed() && !bLongDone) {
-      if (millis() - bPress > 1200) {   // long press threshold
-          bLongDone = true;
-
-          // **** TOGGLE DIAG MODE ON LONG PRESS ****
-          if (!diagMode) {
-              diagMode = true;
-              hubMode = MODE_DIAG;
-              diag_firstDraw = true;
-              M5.Display.fillScreen(BLACK);
-              drawDiagLCD();
-          } else {
-              diagMode = false;
-              hubMode = MODE_MAIN;
-              assigned_firstDraw = true;
-              M5.Display.fillScreen(BLACK);
-              drawMainLCD();
-          }
-
-          return;   // <<< IMPORTANT: prevents redraw override
-      }
-  }
-
-  if (M5.BtnB.wasReleased()) {
-      if (!bLongDone) {
-
-          // ---------------- SHORT PRESS LOGIC ----------------
-
-          if (hubMode == MODE_CORNER_SELECT) {
-
-              // ----- CASE 1: pending MAC belongs to selected corner -----
-              if (identPending && pendingMac.length() > 0 &&
-                  pendingIdentifyIndex == cornerSelection)
-              {
-                  assignCornerMacFromString(cornerSelection, pendingMac);
-                  identPending = false;
-                  pendingMac = "";
-                  pendingIdentifyIndex = -1;
-
-                  M5.Display.fillScreen(BLACK);
-                  M5.Display.setCursor(6,40);
-                  M5.Display.setTextSize(2);
-                  M5.Display.setTextColor(GREEN);
-                  M5.Display.printf("Assigned %s", cornerNames[cornerSelection]);
-                  delay(700);
-
-                  cs_firstDraw = true;
-                  drawCornerSelectScreen();
-              }
-
-              // ----- CASE 2: no pending MAC -> assign HUB MAC -----
-              else {
-                  assignCornerMacFromLocal(cornerSelection);
-
-                  M5.Display.fillScreen(BLACK);
-                  M5.Display.setCursor(6,40);
-                  M5.Display.setTextSize(2);
-                  M5.Display.setTextColor(GREEN);
-                  M5.Display.printf("Assigned HUB %s", cornerNames[cornerSelection]);
-                  delay(700);
-
-                  cs_firstDraw = true;
-                  drawCornerSelectScreen();
-
-                  lastUiPage = -1; // ensure assigned page updates later
-              }
-          }
-
-          // ---------------- NOT IN CORNER-SELECT → TARE ACTION ----------------
-          else {
-              M5.Display.fillScreen(BLACK);
-              M5.Display.setCursor(20, 40);
-              M5.Display.setTextSize(2);
-              M5.Display.setTextColor(YELLOW);
-              M5.Display.println("Taring...");
-
-              tareOffset = hubSmoothed;
-              delay(400);
-
-              M5.Display.fillScreen(BLACK);
-              M5.Display.setCursor(20, 40);
-              M5.Display.setTextSize(2);
-              M5.Display.setTextColor(GREEN);
-              M5.Display.println("Tare Saved");
-
-              delay(600);
-
-              assigned_firstDraw = true;
-              drawMainLCD();
-          }
-      }
-      bLongDone = false;
-  }
-
-  static unsigned long lastUpdateLocal = 0;
-  float v = scale.weight();
-  if (!isnan(hubSmoothed)) hubSmoothed = ALPHA * v + (1 - ALPHA) * hubSmoothed;
-  else hubSmoothed = v;
-
-  if (now - lastUpdateLocal >= REFRESH_MS) {
-    if (hubMode == MODE_DIAG) drawDiagLCD();
-    else if (hubMode == MODE_CORNER_SELECT) drawCornerSelectScreen();
-    else drawMainLCD();
-    lastUpdateLocal = now;
-  }
-
-  // if identifyTarget waiting and a recent espnow packet exists, capture it
-  if (identifyTarget >= 0 && !identPending) {
-    if (millis() - lastEspNowTs <= RECENT_MAC_WINDOW_MS) {
-      char macStr[32];
-      sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
-              lastEspNowMac[0], lastEspNowMac[1], lastEspNowMac[2],
-              lastEspNowMac[3], lastEspNowMac[4], lastEspNowMac[5]);
-      pendingMac = String(macStr);
-      identPending = true;
-      pendingIdentifyIndex = identifyTarget;
-      identifyTarget = -1;
-      discoveryMode = false;
-      Serial.printf("Captured recent MAC for identify: %s\n", macStr);
-      M5.Display.fillScreen(BLACK);
-      M5.Display.setCursor(6,40);
-      M5.Display.setTextSize(2);
-      M5.Display.setTextColor(GREEN);
-      M5.Display.printf("Identified %s", pendingMac.c_str());
-      delay(600);
-      cs_firstDraw = true;
-      drawCornerSelectScreen();
-    } else {
-      if (millis() - identifyStartMillis > IDENTIFY_TIMEOUT_MS) {
-        identifyTarget = -1;
-        identPending = false;
-        pendingMac = "";
-        pendingIdentifyIndex = -1;
-        discoveryMode = false;
-        M5.Display.fillScreen(BLACK);
-        M5.Display.setTextSize(2);
-        M5.Display.setCursor(6,40);
-        M5.Display.setTextColor(RED);
-        M5.Display.println("Identify timeout");
-        delay(600);
-        cs_firstDraw = true;
-        drawCornerSelectScreen();
-      }
+    // --------------------------------------------------------
+    // ROLE: NODE → simple sensor loop
+    // --------------------------------------------------------
+    if (gRole == ROLE_NODE) {
+        nodeLoop();
+        delay(10);
+        return;
     }
-  }
 
-  delay(10);
-} // end loop
+    // --------------------------------------------------------
+    // ROLE: HUB
+    // --------------------------------------------------------
+    M5.update();
+    server.handleClient();
 
-// Optional migration helper to move old per-corner calibration to per-MAC (call from setup() if needed)
-void migrateOldCalibrationIfPresent() {
-  // Check for old keys "slope0..slope3" etc. If present, map to assigned corner macs.
-  prefs.begin("cal", true);
-  bool present = false;
-  for (int i=0;i<4;i++) {
-    float os = prefs.getFloat(("slope"+String(i)).c_str(), NAN);
-    float oi = prefs.getFloat(("inter"+String(i)).c_str(), NAN);
-    if (!isnan(os) && !isnan(oi)) present = true;
-  }
-  prefs.end();
-  if (!present) return;
-  for (int i=0;i<4;i++) {
-    prefs.begin("cal", true);
-    float os = prefs.getFloat(("slope"+String(i)).c_str(), NAN);
-    float oi = prefs.getFloat(("inter"+String(i)).c_str(), NAN);
-    prefs.end();
-    if (!isnan(os) && !isnan(oi)) {
-      char buf[32];
-      sprintf(buf, "%02X:%02X:%02X:%02X:%02X:%02X",
-              cornerMacs[i][0],cornerMacs[i][1],cornerMacs[i][2],
-              cornerMacs[i][3],cornerMacs[i][4],cornerMacs[i][5]);
-      String macStr = String(buf);
-      if (macStr.length() > 0) {
-        saveCalibrationForMac(macStr, os, oi);
-        prefs.begin("cal", false);
-        prefs.remove(("slope"+String(i)).c_str());
-        prefs.remove(("inter"+String(i)).c_str());
-        prefs.end();
-      }
+    // --- Sync device ↔ web GUI ONLY when change comes from web ---
+    if (webCornerSetupActive) {
+        // Web GUI says: "Device MUST be in corner-select"
+        if (hubMode != MODE_CORNER_SELECT) {
+            hubMode = MODE_CORNER_SELECT;
+            cs_firstDraw = true;
+        }
     }
-  }
+    // NOTE: DO NOT force hubMode back to MODE_MAIN if webCornerSetupActive is false.
+    // The device must be allowed to enter/exit corner-select independently (long press A).
+
+    const unsigned long now = millis();
+
+    // --------------------------------------------------------
+    // HUB BEACON (every 500 ms)
+    // --------------------------------------------------------
+    static unsigned long lastHubBeacon = 0;
+    if (now - lastHubBeacon >= 500) {
+        sendHubBeacon();
+        lastHubBeacon = now;
+    }
+
+    // --------------------------------------------------------
+    // BUTTON STATE TRACKERS
+    // --------------------------------------------------------
+    static unsigned long aPressMs = 0;
+    static bool aLongDone = false;
+
+    static unsigned long bPressMs = 0;
+    static bool bLongDone = false;
+
+    // -----------------------------
+    // BUTTON A PRESS START
+    // -----------------------------
+    if (M5.BtnA.wasPressed()) {
+        aPressMs = now;
+        aLongDone = false;
+    }
+
+    // -----------------------------
+    // BUTTON A LONG PRESS
+    // -----------------------------
+    if (M5.BtnA.isPressed() && !aLongDone) {
+        if (now - aPressMs > LONGPRESS_MS) {
+
+            if (hubMode == MODE_MAIN) {
+                // ENTER corner select
+                hubMode = MODE_CORNER_SELECT;
+                webCornerSetupActive = true;
+
+                prefs.begin(PREF_NS_UI, false);
+                prefs.putBool(KEY_CS, true);
+                prefs.end();
+
+                cs_firstDraw = true;
+            }
+            else if (hubMode == MODE_CORNER_SELECT) {
+                // EXIT corner select
+                hubMode = MODE_MAIN;
+                webCornerSetupActive = false;
+
+                prefs.begin(PREF_NS_UI, false);
+                prefs.putBool(KEY_CS, false);
+                prefs.end();
+
+                assigned_firstDraw = true;
+            }
+
+            aLongDone = true;
+        }
+    }
+
+    // -----------------------------
+    // BUTTON A SHORT PRESS
+    // -----------------------------
+    if (M5.BtnA.wasReleased() && !aLongDone) {
+
+        if (hubMode == MODE_MAIN) {
+            uiPage = (uiPage + 1) % 3;
+            assigned_firstDraw = true;
+            cs_firstDraw = true;
+            diag_firstDraw = true;
+        }
+        else if (hubMode == MODE_CORNER_SELECT) {
+            cornerSelection = (cornerSelection + 1) & 3;
+            cs_firstDraw = true;
+        }
+    }
+
+    // -----------------------------
+    // BUTTON B PRESS START
+    // -----------------------------
+    if (M5.BtnB.wasPressed()) {
+        bPressMs = now;
+        bLongDone = false;
+    }
+
+    // -----------------------------
+    // BUTTON B LONG PRESS (DIAG)
+    // -----------------------------
+    if (M5.BtnB.isPressed() && !bLongDone) {
+        if (now - bPressMs > LONGPRESS_MS) {
+
+            if (hubMode == MODE_MAIN) {
+                hubMode = MODE_DIAG;
+                diag_firstDraw = true;
+            }
+            else if (hubMode == MODE_DIAG) {
+                hubMode = MODE_MAIN;
+                assigned_firstDraw = true;
+            }
+
+            bLongDone = true;
+        }
+    }
+
+    // -----------------------------
+    // BUTTON B SHORT PRESS (UNIFIED)
+    // -----------------------------
+    if (M5.BtnB.wasReleased() && !bLongDone) {
+
+        // =========================================
+        // CORNER SELECT MODE (Identify + Assign)
+        // =========================================
+        if (hubMode == MODE_CORNER_SELECT) {
+
+            // ---------------------------------------------------
+            // A) IDENTIFY ACTIVE → confirm for hub OR last ESP-NOW node
+            // ---------------------------------------------------
+            if (identifyTarget >= 0 || identPending) {
+
+                int idx = identifyTarget;
+                if (idx < 0 && pendingIdentifyIndex >= 0) {
+                    idx = pendingIdentifyIndex;
+                }
+
+                if (idx >= 0 && idx < 4) {
+                    uint8_t chosenMac[6];
+                    bool fromNode = false;
+
+                    // If we've seen a node recently, prefer that MAC
+                    if (lastEspNowTs > 0 && (now - lastEspNowTs) <= RECENT_MAC_WINDOW_MS) {
+                        memcpy(chosenMac, lastEspNowMac, 6);
+                        fromNode = true;
+                    } else {
+                        // Otherwise, treat this as hub identify → use hub's MAC
+                        esp_read_mac(chosenMac, ESP_MAC_WIFI_STA);
+                        fromNode = false;
+                    }
+
+                    // Apply mapping
+                    clearMacFromOtherCorners(chosenMac);
+                    memcpy(cornerMacs[idx], chosenMac, 6);
+                    cornerAssigned[idx] = true;
+
+                    saveMap();
+                    mapVersion++;
+
+                    // For web popup: remember which MAC was used
+                    char macStr[32];
+                    sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
+                            chosenMac[0], chosenMac[1], chosenMac[2],
+                            chosenMac[3], chosenMac[4], chosenMac[5]);
+                    pendingMac           = macStr;
+                    pendingIdentifyIndex = idx;
+                    identPending         = false; // mapping already applied
+
+                    Serial.printf("B-press Identify confirm: %s for corner %d (%s)\n",
+                                  macStr, idx, fromNode ? "node" : "hub");
+                }
+
+                // Clear identify state
+                identifyTarget = -1;
+                discoveryMode  = false;
+
+                hubMode = MODE_MAIN;
+                webCornerSetupActive = false;
+
+                cs_firstDraw       = true;
+                assigned_firstDraw = true;
+                drawMainLCD();
+                beep();
+                return;
+            }
+
+            // ---------------------------------------------------
+            // B) NO IDENTIFY ACTIVE → assign hub to selected corner
+            // ---------------------------------------------------
+            assignCornerMacFromLocal(cornerSelection);
+            saveMap();
+            mapVersion++;
+
+            hubMode = MODE_MAIN;
+            webCornerSetupActive = false;
+
+            cs_firstDraw       = true;
+            assigned_firstDraw = true;
+            drawMainLCD();
+            beep();
+            return;
+        }
+
+        // =========================================
+// MAIN SCREEN → TARE (LOCAL + NODE SUPPORT)
+// =========================================
+if (hubMode == MODE_MAIN) {
+
+    int mc = getAssignedCorner();
+
+    if (mc >= 0) {
+        // ------------------------------
+        // TARE REMOTE NODE (if present)
+        // ------------------------------
+        if (cornerAssigned[mc]) {
+
+            // Check if this MAC belongs to hub or node
+            uint8_t hubmac[6];
+            esp_read_mac(hubmac, ESP_MAC_WIFI_STA);
+
+            if (memcmp(cornerMacs[mc], hubmac, 6) != 0) {
+                // ---- Remote node: send remote zero ----
+                uint8_t cmd = 'Z';
+                esp_now_send(cornerMacs[mc], &cmd, 1);
+                Serial.printf("[TARE] Sent remote zero to corner %d\n", mc);
+            }
+        }
+
+        // ------------------------------
+        // TARE HUB LOCAL VALUE
+        // ------------------------------
+        globalTare[mc] = cornerWeights[mc];
+        Serial.printf("[TARE] Local hub tare applied on corner %d\n", mc);
+    }
+    else {
+        // Hub unassigned → local tare only
+        float h = hubCalibratedKg();
+        if (!isnan(h)) {
+            globalTare[0] = h;    // or keep a dedicated var if desired
+            Serial.println("[TARE] Hub unassigned → local tare only");
+        }
+    }
+
+    beep();
+    return;
+}
+  
+
+    }
+
+    // --------------------------------------------------------
+    // READ HUB LOAD CELL
+    // --------------------------------------------------------
+    Units.update();
+    float v = NAN;
+
+    if (weightUnit.updated()) {
+        v = weightUnit.weight() / 1000.0f;  // grams → kg
+    }
+
+    if (!isnan(v)) {
+        if (isnan(hubSmoothed))
+            hubSmoothed = v;
+        else
+            hubSmoothed = ALPHA * v + (1 - ALPHA) * hubSmoothed;
+    }
+
+    // Store hub reading into mapped corner
+    int hubCorner = getAssignedCorner();
+    if (hubCorner >= 0) {
+        cornerWeights[hubCorner] = hubCalibratedKg();
+    }
+
+    // --------------------------------------------------------
+    // WEIGHT-BASED IDENTIFY
+    // --------------------------------------------------------
+    if (identifyTarget >= 0 && !isnan(hubSmoothed)) {
+
+        if (hubSmoothed > 3.0f) {
+
+            int idx = identifyTarget;
+
+            assignCornerMacFromLocal(idx);
+            saveMap();
+            mapVersion++;
+
+            uint8_t hubmac[6];
+            esp_read_mac(hubmac, ESP_MAC_WIFI_STA);
+
+            char macStr[32];
+            sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X",
+                hubmac[0], hubmac[1], hubmac[2],
+                hubmac[3], hubmac[4], hubmac[5]);
+
+            pendingMac           = macStr;
+            pendingIdentifyIndex = idx;
+            identPending         = true;
+
+            identifyTarget = -1;
+            discoveryMode  = false;
+
+            cs_firstDraw       = true;
+            assigned_firstDraw = true;
+
+            hubMode = MODE_MAIN;
+            drawMainLCD();
+            beep();
+            return;
+        }
+    }
+
+    // --------------------------------------------------------
+    // SCREEN REFRESH
+    // --------------------------------------------------------
+    static unsigned long lastUpdate = 0;
+
+    if (now - lastUpdate >= REFRESH_MS) {
+
+        switch (hubMode) {
+            case MODE_DIAG:          drawDiagLCD();            break;
+            case MODE_CORNER_SELECT: drawCornerSelectScreen(); break;
+            default:                 drawMainLCD();            break;
+        }
+
+        lastUpdate = now;
+    }
+
+    delay(10);
 }
 
+
+// --------------------------------------------
+// Global function definition (correct placement)
+// --------------------------------------------
+void nodeSendWeight(float kg) {
+    struct __attribute__((packed)) {
+        uint8_t t;
+        float   w;
+    } pkt;
+
+    pkt.t = 'W';
+    pkt.w = kg;
+
+    if (!roleDetectionActive)
+        esp_now_send(nullptr, (uint8_t*)&pkt, sizeof(pkt));
+}
